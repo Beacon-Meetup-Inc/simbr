@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fake pgrep: a process "runs" when its name (the last argument) is a line in
+# $FAKE_STATE/running. Never looks at real processes.
+# $FAKE_STATE/procs ("<pid><TAB><name><TAB><cwd>" lines) also lists processes WITH
+# a pid and a working folder (read by the fake lsof): their pids are printed, as
+# the real pgrep does, and count as running too.
+name="${!#}"
+rc=1
+grep -qxF -- "$name" "$FAKE_STATE/running" 2>/dev/null && rc=0
+if [ -f "$FAKE_STATE/procs" ]; then
+  while IFS=$'\t' read -r pid pname _cwd; do
+    [ "$pname" = "$name" ] && { echo "$pid"; rc=0; }
+  done < "$FAKE_STATE/procs"
+fi
+exit "$rc"

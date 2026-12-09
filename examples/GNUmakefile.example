@@ -1,0 +1,76 @@
+# Example GNUmakefile routing wrapper for Simbr.
+#
+# Drop this file alongside your project's `Makefile` (for example in `mobile/`).
+# GNU make reads `GNUmakefile` before `Makefile`:
+#   * On macOS, inside a remote Mac invocation (`MB_REMOTE=1`), under an
+#     explicit local override (`MB_LOCAL=1`), or when `simbr` is not installed,
+#     it includes `Makefile` and runs natively.
+#   * On Windows/WSL or Linux with `simbr` installed, it routes targets to your
+#     paired Mac via `simbr make`, forwarding any explicitly whitelisted
+#     command-line variables (`SIMBR_FORWARD_KNOBS`).
+#   * Optional: list Linux-capable targets (e.g. Android/JVM unit tests) in
+#     `SIMBR_LOCAL_SAFE` to run them natively on your local machine when
+#     `ANDROID_LOCAL=1` (pass `ANDROID_LOCAL=0` to route them to the Mac).
+
+SIMBR_OS := $(shell uname -s)
+
+ifeq ($(SIMBR_OS),Darwin)
+include Makefile
+else ifdef MB_REMOTE
+include Makefile
+else ifdef MB_LOCAL
+include Makefile
+else ifeq ($(shell command -v simbr 2>/dev/null),)
+include Makefile
+else
+
+SIMBR_GOALS := $(MAKECMDGOALS)
+
+# Optional: targets that do not need macOS and can run locally on Linux/WSL.
+# Leave empty to route every target to the Mac.
+SIMBR_LOCAL_SAFE :=
+ANDROID_LOCAL ?= 1
+
+ifneq ($(strip $(ANDROID_LOCAL)),0)
+ifneq ($(SIMBR_GOALS),)
+ifeq ($(filter-out $(SIMBR_LOCAL_SAFE),$(SIMBR_GOALS)),)
+SIMBR_ROUTE_LOCAL := 1
+endif
+endif
+endif
+
+ifdef SIMBR_ROUTE_LOCAL
+include Makefile
+else
+
+# Whitelist Makefile variables you want forwarded when set on the command line:
+SIMBR_FORWARD_KNOBS := FILTER TEST_FILTER CONFIGURATION SCHEME DESTINATION
+simbr_on_cmdline = $(filter command line,$(origin $(1)))
+simbr_arg = '$(1)=$(subst ','\'',$(value $(1)))'
+SIMBR_FORWARD_VARS := $(foreach v,$(SIMBR_FORWARD_KNOBS),$(if $(call simbr_on_cmdline,$(v)),$(call simbr_arg,$(v))))
+
+# Warn if the user passed a command-line variable mentioned in Makefile that
+# isn't in SIMBR_FORWARD_KNOBS (so overrides are never silently dropped).
+SIMBR_CMDLINE_OTHER := $(foreach v,$(filter-out MB_% SIMBR_% ANDROID_LOCAL $(SIMBR_FORWARD_KNOBS),$(.VARIABLES)),$(if $(filter command line,$(origin $(v))),$(v)))
+SIMBR_NOT_FORWARDED := $(if $(strip $(SIMBR_CMDLINE_OTHER)),$(strip $(shell grep -owE '$(subst $(eval) ,|,$(strip $(SIMBR_CMDLINE_OTHER)))' Makefile 2>/dev/null | sort -u)))
+ifneq ($(SIMBR_NOT_FORWARDED),)
+$(warning [simbr] NOT forwarded to the Mac: $(SIMBR_NOT_FORWARDED). Run `simbr make <target> VAR=val` or add it to SIMBR_FORWARD_KNOBS.)
+endif
+
+ifeq ($(SIMBR_GOALS),)
+.DEFAULT_GOAL := __simbr_route
+__simbr_route:
+	@simbr make
+.PHONY: __simbr_route
+else
+$(firstword $(SIMBR_GOALS)):
+	@simbr make $(SIMBR_GOALS) $(SIMBR_FORWARD_VARS)
+ifneq ($(wordlist 2,$(words $(SIMBR_GOALS)),$(SIMBR_GOALS)),)
+$(wordlist 2,$(words $(SIMBR_GOALS)),$(SIMBR_GOALS)):
+	@:
+endif
+.PHONY: $(SIMBR_GOALS)
+endif
+
+endif # SIMBR_ROUTE_LOCAL
+endif # routing mode

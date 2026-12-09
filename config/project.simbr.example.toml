@@ -1,0 +1,47 @@
+# Optional repository-level Simbr configuration (<repo>/.simbr.toml).
+#
+# Commit this file to your project repository to share project-specific sync
+# ignores, reverse-pull outputs, worktree layout, and disk-reclaim paths across
+# your team. Machine-specific settings (Mac host, user, SSH key, local_root)
+# stay in each developer's private `~/.simbr/config.toml`, which always takes
+# precedence over this file.
+
+[workspace]
+# Directory (relative to repo root) holding git worktrees. Each worktree gets
+# its own on-demand Mutagen session (`mb-<name>--<worktree>`) that pauses when
+# idle. Default: ".worktrees".
+worktrees_dir = ".worktrees"
+# Optional fallback subdir for `simbr make` when invoked outside the repo:
+# make_dir = "mobile"
+
+[sync]
+# Project-specific Mutagen ignores appended to Simbr's built-in ignore list.
+# Supports Mutagen `!` negations (order-sensitive).
+extra_ignores = [
+  # "**/tests/results",
+  # "**/artifacts",
+]
+
+[disk]
+# Mirror-relative build directories eligible for `simbr reclaim-disk` and
+# pre-build auto-reclaim (iOS `*.xcarchive` release archives are always kept).
+build_dirs        = [".build", "mobile/.build"]
+mirror_build_dirs = [".build", "build", "mobile/.build", "mobile/shared/build", "mobile/android/app/build"]
+
+[reverse_pull]
+# Files or directories (trailing `/`) generated on the Mac that `simbr make`
+# pulls back into the active local checkout (or active git worktree).
+# export-spec      = ["openapi-spec.json"]
+# generate-strings = ["android/app/src/main/res/values/strings.xml", "ios/Localizable.xcstrings"]
+# codegen_targets  = ["compile-shared", "build-android", "build-ios"]
+# codegen_paths    = ["shared/build/generated/openapi/"]
+
+[make]
+# Override default target routing classifications if your Makefile uses custom names:
+# disk_exempt_targets   = ["clean", "clean-ios"]
+# lock_free_targets     = ["help", "logs-ios", "logs-android"]
+# pty_targets           = ["setup"]
+# ios_targets           = ["run-ios", "run-ios-simulator"]
+# android_targets       = ["run-android", "run-android-simulator"]
+# sync_pause_targets    = ["archive-beta-ios", "publish-beta-ios"]
+# device_launch_targets = ["relaunch-ios", "relaunch-android"]

@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+# Build artifacts
+*.tgz
+simbr-mac-agent.tgz
+# Local state (never commit secrets or machine-specific config)
+.simbr/
+*.pub
+id_ed25519*
+known_hosts
+config.toml
+# Local scratch
+.worktrees/
+# OS
+.DS_Store

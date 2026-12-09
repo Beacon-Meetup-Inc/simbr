@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Simbr exec-agent (Mac side).
+
+Runs a single toolchain command on the Mac on behalf of a Windows/WSL client
+and returns faithful behavior:
+
+  * pipe mode  -> tool runs in its OWN session/process-group with binary-clean
+                  stdout/stderr (the child writes straight to the inherited SSH
+                  channel fds; the agent never buffers/relays bytes). Ctrl-C is
+                  delivered as SIGINT to the whole group via `exec-agent kill`;
+                  if SSH drops (SIGHUP/SIGTERM), the agent escalates SIGINT ->
+                  SIGTERM -> SIGKILL so builds never linger orphaned. The TRUE
+                  exit code is recorded so the client disambiguates it from
+                  SSH's overloaded 255.
+  * pty mode   -> tool runs attached to the SSH-allocated PTY (ssh -tt) keeping
+                  the controlling terminal, so color / prompts / Ctrl-C work
+                  natively; exit code propagates directly through ssh.
+
+Verbs:
+  exec-agent runb64 <BASE64>   # base64(JSON {token,cwd,mode,cmd:[...]})
+  exec-agent run --token T --cwd DIR --mode pipe|pty -- TOOL [ARGS...]
+  exec-agent kill T            # SIGINT the recorded process group
+  exec-agent exitcode T        # print the recorded exit code (then remove it)
+"""
+import base64
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.environ.get("SIMBR_AGENT_HOME", os.path.expanduser("~/.simbr-agent"))
+RUN_DIR = os.path.join(HOME, "run")
+EXIT_DIR = os.path.join(HOME, "exit")
+EXIT_TTL_S = int(os.environ.get("SIMBR_EXIT_TTL_S", "86400"))
+RELAY_GRACE_S = float(os.environ.get("SIMBR_RELAY_GRACE_S", "5"))
+
+
+def _safe(token):
+    if not token or token in (".", "..") or token.startswith(".") or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", token):
+        sys.exit("exec-agent: invalid token")
+    return token
+
+
+def _write_atomic(path, text):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def _prune_stale():
+    """Reclaim abandoned exit/run marker files so ~/.simbr-agent never grows unboundedly."""
+    now = time.time()
+    try:
+        for entry in os.scandir(EXIT_DIR):
+            try:
+                if entry.is_file() and (now - entry.stat().st_mtime) > EXIT_TTL_S:
+                    os.remove(entry.path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        for entry in os.scandir(RUN_DIR):
+            if not entry.is_file() or entry.name.startswith("screen-") or ".tmp" in entry.name:
+                continue
+            try:
+                with open(entry.path) as fh:
+                    pgid = int(fh.read().strip())
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    os.remove(entry.path)
+                except PermissionError:
+                    pass
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+
+
+def _augment_path():
+    """Prepend standard Mac tool dirs to PATH for non-interactive SSH shells."""
+    extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+             os.path.expanduser("~/.local/bin")]
+    base = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    cur = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen = set(cur)
+    os.environ["PATH"] = os.pathsep.join(
+        [p for p in extra if p not in seen] + cur + ([] if cur else base))
+
+
+def _augment_android_sdk():
+    """Expose the Android SDK (+ platform-tools on PATH) to Mac-side builds."""
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if not sdk:
+        candidates = [
+            os.path.expanduser("~/Library/Android/sdk"),  # Android Studio default
+            "/usr/local/share/android-sdk",               # Homebrew (Intel)
+            "/opt/homebrew/share/android-sdk",            # Homebrew (Apple Silicon)
+        ]
+        sdk = next((p for p in candidates if os.path.isdir(p)), None)
+        if sdk:
+            os.environ["ANDROID_HOME"] = sdk
+            os.environ["ANDROID_SDK_ROOT"] = sdk
+    if sdk:
+        pt = os.path.join(sdk, "platform-tools")
+        cur = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        if os.path.isdir(pt) and pt not in cur:
+            os.environ["PATH"] = os.pathsep.join(cur + [pt])
+
+
+def _augment_java_home():
+    """Expose a JDK to Mac-side Gradle / Kotlin builds over non-interactive SSH."""
+    if os.environ.get("JAVA_HOME"):
+        return
+    candidates = [
+        "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+        "/usr/local/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+        os.path.expanduser(
+            "~/Applications/Android Studio.app/Contents/jbr/Contents/Home"),
+        "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+    ]
+    jdk = next((p for p in candidates if os.path.isdir(p)), None)
+    if not jdk:
+        try:
+            out = subprocess.run(["/usr/libexec/java_home"], capture_output=True,
+                                 text=True, timeout=5)
+            if out.returncode == 0 and out.stdout.strip():
+                jdk = out.stdout.strip()
+        except Exception:
+            pass
+    if jdk:
+        os.environ["JAVA_HOME"] = jdk
+        os.environ["PATH"] = os.path.join(jdk, "bin") + os.pathsep + os.environ.get("PATH", "")
+
+
+def _escalate_killpg(pgid, grace):
+    """Send SIGINT -> SIGTERM -> SIGKILL to a detached process group."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        if sig == signal.SIGKILL:
+            return
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+
+
+def _run(token, cwd, mode, cmd):
+    """Shared run path for both the runb64 and --flag forms."""
+    if not (token and mode and cmd):
+        sys.exit("exec-agent run: need token, mode, and a command")
+    _safe(token)
+    _augment_path()
+    _augment_android_sdk()
+    _augment_java_home()
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(EXIT_DIR, exist_ok=True)
+    _prune_stale()
+
+    pipe = (mode == "pipe")
+    cwd = cwd or os.path.expanduser("~")
+    if not os.path.isdir(cwd):
+        sys.stderr.write("simbr: remote working dir not found: %s "
+                         "(is the workspace synced? run: simbr sync flush)\n" % cwd)
+        if pipe:
+            _write_atomic(os.path.join(EXIT_DIR, token), "127")
+        sys.exit(127)
+
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, start_new_session=pipe)
+    except FileNotFoundError:
+        sys.stderr.write("simbr: command not found on Mac: %s\n" % cmd[0])
+        if pipe:
+            _write_atomic(os.path.join(EXIT_DIR, token), "127")
+        sys.exit(127)
+
+    runfile = os.path.join(RUN_DIR, token)
+    if pipe:
+        _write_atomic(runfile, str(proc.pid))  # pgid == pid for a session leader
+        relay_started = {"v": False}
+
+        def _relay(_signum, _frame):
+            # SSH sends SIGHUP/SIGTERM when the channel drops. Escalate on a
+            # daemon thread so a build ignoring SIGINT cannot linger orphaned.
+            if relay_started["v"]:
+                return
+            relay_started["v"] = True
+            t = threading.Thread(target=_escalate_killpg,
+                                 args=(proc.pid, RELAY_GRACE_S), daemon=True)
+            t.start()
+
+        signal.signal(signal.SIGHUP, _relay)
+        signal.signal(signal.SIGTERM, _relay)
+
+    rc = proc.wait()
+    code = rc if rc >= 0 else 128 - rc
+    # Only pipe mode reads exitcode back; skipping exit files in pty mode
+    # prevents orphaned marker files from accumulating in EXIT_DIR.
+    if pipe:
+        _write_atomic(os.path.join(EXIT_DIR, token), str(code))
+    try:
+        os.remove(runfile)
+    except OSError:
+        pass
+    sys.exit(code)
+
+
+def do_runb64(b64):
+    if not re.fullmatch(r"[A-Za-z0-9+/=]+", b64 or ""):
+        sys.exit("exec-agent runb64: invalid payload")
+    try:
+        obj = json.loads(base64.b64decode(b64))
+    except Exception:
+        sys.exit("exec-agent runb64: undecodable payload")
+    if not isinstance(obj, dict):
+        sys.exit("exec-agent runb64: bad payload")
+    cmd = obj.get("cmd")
+    if not isinstance(cmd, list) or not all(isinstance(x, str) for x in cmd):
+        sys.exit("exec-agent runb64: bad cmd")
+    _run(obj.get("token"), obj.get("cwd"), obj.get("mode"), cmd)
+
+
+def do_run(argv):
+    token = cwd = mode = None
+    cmd = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--token", "--cwd", "--mode"):
+            if i + 1 >= len(argv):
+                sys.exit("exec-agent run: missing value for %s" % a)
+            val = argv[i + 1]; i += 2
+            if a == "--token": token = val
+            elif a == "--cwd": cwd = val
+            else: mode = val
+        elif a == "--":
+            cmd = argv[i + 1:]; break
+        else:
+            sys.exit("exec-agent run: unexpected arg %r" % a)
+    _run(token, cwd, mode, cmd)
+
+
+def do_kill(token):
+    _safe(token)
+    try:
+        with open(os.path.join(RUN_DIR, token)) as fh:
+            pgid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.killpg(pgid, signal.SIGINT)
+    except ProcessLookupError:
+        pass
+
+
+def do_exitcode(token):
+    _safe(token)
+    path = os.path.join(EXIT_DIR, token)
+    try:
+        with open(path) as fh:
+            sys.stdout.write(fh.read().strip())
+        os.remove(path)
+    except OSError:
+        sys.exit(1)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit("usage: exec-agent runb64|run|kill|exitcode ...")
+    verb, rest = sys.argv[1], sys.argv[2:]
+    if verb == "runb64":
+        do_runb64(rest[0] if rest else "")
+    elif verb == "run":
+        do_run(rest)
+    elif verb == "kill":
+        do_kill(rest[0] if rest else "")
+    elif verb == "exitcode":
+        do_exitcode(rest[0] if rest else "")
+    else:
+        sys.exit("exec-agent: unknown verb %r" % verb)
+
+
+if __name__ == "__main__":
+    main()

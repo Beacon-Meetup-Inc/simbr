@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake pkill — records the pattern instead of signalling anything real, so a
+# test run can never reach outside its sandbox.
+echo "$*" >> "$FAKE_STATE/pkills"
+exit 0

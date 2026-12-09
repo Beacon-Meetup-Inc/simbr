@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Simbr agent-gate (Mac side) — the OPTIONAL hardening seam. Install it as a
+# forced command in the service account's ~/.ssh/authorized_keys so a leaked key
+# can ONLY reach the three agent verbs, never an arbitrary shell. NOTE: this
+# blocks shell access and argument injection; it does NOT sandbox WHICH binary the
+# agent ultimately runs (it still executes the build/test command handed to it).
+# Scope the key with from="<cidr>" and treat it as equivalent to a Mac login:
+#
+#   from="192.168.1.0/24",no-agent-forwarding,no-X11-forwarding,no-user-rc,no-pty,\
+#   command="$HOME/.simbr-agent/bin/agent-gate" ssh-ed25519 AAAA... simbr@win
+#
+# It accepts ONLY the three agent verbs, whose payloads are a base64 blob or a
+# restricted token — both free of spaces and shell metacharacters — so there is
+# nothing to word-split or inject, and it execs the trusted agent DIRECTLY (never
+# `sh -c`, never `eval`). Simbr works WITHOUT this (plain key) for simplicity
+# on a trusted LAN; enable it whenever you want stricter SSH key scoping.
+#
+# NOTE: read-only target queries DO go via the gate-safe `runb64` path. The
+# live simulator stream (`baguette serve` / `mb-input`), Mutagen sync, and
+# `simbr` disk/claim/orphan probes run separate SSH commands that are NOT
+# allowlisted here, so full workflows currently require plain-key mode (or a
+# separate key for Mutagen/streaming). PTY mode is disabled by `no-pty` above;
+# use plain-key mode for interactive `pod`/`fastlane`. Extending the allowlist
+# to cover the full surface is tracked in ROADMAP.md.
+set -euo pipefail
+
+AGENT_HOME="${SIMBR_AGENT_HOME:-$HOME/.simbr-agent}"
+EXEC_AGENT="$AGENT_HOME/bin/exec-agent"
+PY="${SIMBR_PYTHON:-/usr/bin/env python3}"
+
+cmd="${SSH_ORIGINAL_COMMAND:-}"
+[ -n "$cmd" ] || { echo "agent-gate: interactive shells are not permitted" >&2; exit 1; }
+
+# Normalize a leading "~/" (forced commands are NOT shell-expanded) so the client
+# default agent path (~/.simbr-agent/bin/exec-agent) matches $EXEC_AGENT.
+case "$cmd" in "~/"*) cmd="$HOME/${cmd#\~/}";; esac
+
+deny() { echo "agent-gate: command not permitted" >&2; exit 126; }
+
+# Expect exactly: "<EXEC_AGENT> <verb> <arg>"
+prefix="$EXEC_AGENT "
+case "$cmd" in "$prefix"*) rest="${cmd#"$prefix"}";; *) deny;; esac
+verb="${rest%% *}"
+arg="${rest#* }"
+[ "$arg" = "$rest" ] && arg=""        # no second field
+
+case "$verb" in
+  runb64)
+    case "$arg" in *[!A-Za-z0-9+/=]*|"") deny;; esac     # base64 charset only
+    exec $PY "$EXEC_AGENT" runb64 "$arg" ;;
+  kill|exitcode)
+    case "$arg" in ''|.|..|.*|*[!A-Za-z0-9._-]*) deny;; esac     # token charset only
+    exec $PY "$EXEC_AGENT" "$verb" "$arg" ;;
+  *) deny ;;
+esac

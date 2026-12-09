@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""Simbr mb-input — Mac-side pluggable, version-gated UI-injection backend.
+
+Runs on the Mac (invoke over `simbr ssh`) for input diagnostics (`caps`,
+`selftest`), scripted/headless injection (`tap`/`swipe`/`text`/`key`), and a
+persistent low-latency JSON stdin/stdout channel (`serve`):
+
+  * **iOS 26+**: `tddworks/baguette` injects via the 9-arg HID / digitizer 0x32
+    path (`idb` and `AXe` HID taps are silently dropped on iOS 26).
+  * **iOS <= 18**: `idb` works for input, and its Accessibility readback
+    (`idb ui describe-all`) works on all iOS versions as a validation oracle.
+  * **`AXe`**: manual `--backend axe` override only.
+
+Coordinates arrive NORMALIZED (fx, fy in 0..1 of the rendered screen). This
+script resolves and caches the authoritative device point size per UDID.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+AGENT_HOME = os.environ.get("SIMBR_AGENT_HOME", os.path.expanduser("~/.simbr-agent"))
+RUN_DIR = os.path.join(AGENT_HOME, "run")
+
+HID_TO_BAGUETTE = {40: "Enter", 42: "Backspace", 41: "Escape", 43: "Tab", 44: "Space"}
+
+INSTALL_HINT = {
+    "baguette": "brew install tddworks/tap/baguette   (Apple Silicon, requires Xcode 26)",
+    "idb": "pipx install fb-idb  &&  brew install facebook/fb/idb-companion",
+    "axe": "brew install cameroncooke/axe/axe",
+}
+
+
+def _augment_path():
+    extra = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+             os.path.expanduser("~/.local/bin")]
+    base = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    cur = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen = set(cur)
+    os.environ["PATH"] = os.pathsep.join(
+        [p for p in extra if p not in seen] + cur + ([] if cur else base))
+
+
+def which(name):
+    return shutil.which(name) is not None
+
+
+def fail(msg, code=2):
+    sys.stderr.write("mb-input: " + msg + "\n")
+    sys.exit(code)
+
+
+def run(argv, stdin=None, timeout=60):
+    try:
+        r = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except FileNotFoundError:
+        return 127, "", "command not found: %s" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out: %s" % " ".join(argv)
+
+
+def emit(result):
+    rc, out, err = result
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    sys.exit(rc)
+
+
+def detect_ios_major(udid):
+    rc, out, _ = run(["xcrun", "simctl", "list", "devices", "--json"], timeout=25)
+    if rc == 0 and out:
+        try:
+            data = json.loads(out)
+            for runtime, devs in (data.get("devices") or {}).items():
+                for d in devs:
+                    if d.get("udid") == udid:
+                        m = re.search(r"iOS[ ._-](\d+)", runtime)
+                        if m:
+                            return int(m.group(1))
+        except Exception:
+            pass
+    rc, out, _ = run(["idb", "describe", "--udid", udid, "--json"], timeout=20)
+    if rc == 0 and out:
+        try:
+            ov = str(json.loads(out).get("os_version") or "")
+            m = re.search(r"(\d+)", ov)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+    return None
+
+
+def available():
+    return {b: which(b) for b in ("baguette", "idb", "axe")}
+
+
+def choose_backend(udid, requested):
+    if requested and requested != "auto":
+        return requested
+    av = available()
+    major = detect_ios_major(udid)
+    if major is not None and major >= 26:
+        return "baguette"
+    if major is not None and major < 26:
+        return "idb" if av["idb"] else "baguette"
+    return "baguette" if av["baguette"] else "idb"
+
+
+def require_backend(b):
+    if b == "simctl":
+        if not which("xcrun"):
+            fail("xcrun not found (install Xcode command line tools: xcode-select --install)")
+        return
+    if not which(b):
+        hint = INSTALL_HINT.get(b, "(unknown)")
+        fail("backend '%s' is not installed on the Mac. Install: %s" % (b, hint))
+
+
+def _parse_json_loose(s):
+    s = (s or "").strip()
+    try:
+        v = json.loads(s)
+        if isinstance(v, list):
+            return v
+        if isinstance(v, dict):
+            return [v]
+    except Exception:
+        pass
+    out = []
+    for line in s.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return out
+
+
+def _screen_from_idb(udid):
+    rc, out, _ = run(["idb", "ui", "describe-all", "--udid", udid], timeout=30)
+    if rc == 0 and out:
+        mw = mh = 0.0
+        for e in _parse_json_loose(out):
+            fr = e.get("frame") if isinstance(e, dict) else None
+            if isinstance(fr, dict):
+                try:
+                    mw = max(mw, float(fr.get("width") or 0))
+                    mh = max(mh, float(fr.get("height") or 0))
+                except Exception:
+                    pass
+        if mw and mh:
+            return (round(mw), round(mh))
+    rc, out, _ = run(["idb", "describe", "--udid", udid, "--json"], timeout=20)
+    if rc == 0 and out:
+        try:
+            sd = json.loads(out).get("screen_dimensions") or {}
+            w, h, dens = sd.get("width"), sd.get("height"), sd.get("density") or 1
+            if w and h:
+                return (round(w / dens), round(h / dens))
+        except Exception:
+            pass
+    return None
+
+
+def _cache_path(udid):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", udid)
+    return os.path.join(RUN_DIR, "screen-" + safe)
+
+
+def need_screen(udid, override):
+    if override:
+        m = re.fullmatch(r"(\d+)x(\d+)", override.strip().lower())
+        if not m:
+            fail("bad --screen %r (want WIDTHxHEIGHT, e.g. 393x852)" % override)
+        return (int(m.group(1)), int(m.group(2)))
+    cache = _cache_path(udid)
+    try:
+        with open(cache) as fh:
+            m = re.fullmatch(r"(\d+)x(\d+)", fh.read().strip())
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+    except OSError:
+        pass
+    sz = _screen_from_idb(udid)
+    if not sz:
+        fail("could not resolve device point size (idb describe-all failed). "
+             "Pass --screen WIDTHxHEIGHT, or install fb-idb on the Mac.")
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        with open(cache, "w") as fh:
+            fh.write("%dx%d" % sz)
+    except OSError:
+        pass
+    return sz
+
+
+def b_tap(backend, udid, x, y, w, h, duration):
+    if backend == "baguette":
+        argv = ["baguette", "tap", "--udid", udid, "--x", str(x), "--y", str(y),
+                "--width", str(w), "--height", str(h)]
+        if duration is not None:
+            argv += ["--duration", str(duration)]
+        return run(argv)
+    if backend == "idb":
+        return run(["idb", "ui", "tap", "--udid", udid, str(x), str(y)])
+    if backend == "axe":
+        return run(["axe", "tap", "-x", str(x), "-y", str(y), "--udid", udid])
+    fail("backend %r cannot tap" % backend)
+
+
+def b_swipe(backend, udid, x1, y1, x2, y2, w, h, duration):
+    if backend == "baguette":
+        argv = ["baguette", "swipe", "--udid", udid,
+                "--start-x", str(x1), "--start-y", str(y1),
+                "--end-x", str(x2), "--end-y", str(y2),
+                "--width", str(w), "--height", str(h)]
+        if duration is not None:
+            argv += ["--duration", str(duration)]
+        return run(argv)
+    if backend == "idb":
+        argv = ["idb", "ui", "swipe", "--udid", udid, str(x1), str(y1), str(x2), str(y2)]
+        if duration is not None:
+            argv += ["--duration", str(duration)]
+        return run(argv)
+    if backend == "axe":
+        return run(["axe", "swipe", "--start-x", str(x1), "--start-y", str(y1),
+                    "--end-x", str(x2), "--end-y", str(y2), "--udid", udid])
+    fail("backend %r cannot swipe" % backend)
+
+
+def b_text(backend, udid, s):
+    if backend == "baguette":
+        return run(["baguette", "type", "--udid", udid, "--text", s])
+    if backend == "idb":
+        return run(["idb", "ui", "text", "--udid", udid, s])
+    if backend == "axe":
+        return run(["axe", "type", s, "--udid", udid])
+    fail("backend %r cannot type text" % backend)
+
+
+def b_key(backend, udid, hid):
+    if backend == "baguette":
+        name = HID_TO_BAGUETTE.get(hid)
+        if not name:
+            fail("key HID %d not mapped for the baguette backend "
+                 "(only %s are)" % (hid, ", ".join(map(str, HID_TO_BAGUETTE))))
+        return run(["baguette", "key", "--udid", udid, "--code", name])
+    if backend == "idb":
+        return run(["idb", "ui", "key", "--udid", udid, str(hid)])
+    if backend == "axe":
+        return run(["axe", "key", str(hid), "--udid", udid])
+    fail("backend %r cannot send keys" % backend)
+
+
+def describe_all(udid):
+    rc, out, _ = run(["idb", "ui", "describe-all", "--udid", udid], timeout=30)
+    if rc == 0 and out.strip():
+        return re.sub(r"\s+", " ", out.strip())
+    rc, out, _ = run(["baguette", "describe-ui", "--udid", udid], timeout=30)
+    if rc == 0 and out.strip():
+        return re.sub(r"\s+", " ", out.strip())
+    return None
+
+
+def cmd_caps(udid):
+    av = available()
+    major = detect_ios_major(udid)
+    chosen = choose_backend(udid, None)
+    print("udid:        %s" % udid)
+    print("ios_major:   %s" % (major if major is not None else "unknown"))
+    print("installed:   %s" % (", ".join(k for k, v in av.items() if v) or "(none)"))
+    print("auto_backend:%s" % chosen)
+    if major is not None and major >= 26 and chosen == "idb":
+        print("WARNING: idb input is broken on iOS 26 (silent drop). Install baguette.")
+    if chosen != "simctl" and not av.get(chosen, False):
+        print("WARNING: chosen backend '%s' is NOT installed — %s"
+              % (chosen, INSTALL_HINT.get(chosen, "")))
+
+
+def cmd_selftest(udid, screen, backend):
+    av = available()
+    major = detect_ios_major(udid)
+    chosen = backend if backend and backend != "auto" else choose_backend(udid, None)
+    print("== mb-input selftest ==")
+    print("udid=%s ios_major=%s backend=%s" % (udid, major if major is not None else "?", chosen))
+    print("installed: %s" % (", ".join(k for k, v in av.items() if v) or "(none)"))
+    if chosen != "simctl" and not av.get(chosen, False):
+        print("FAIL: backend '%s' not installed. Install: %s"
+              % (chosen, INSTALL_HINT.get(chosen, "")))
+        sys.exit(1)
+    try:
+        w, h = need_screen(udid, screen)
+    except SystemExit:
+        print("FAIL: could not resolve screen point size (pass --screen WIDTHxHEIGHT).")
+        sys.exit(1)
+    print("screen_points=%dx%d" % (w, h))
+    before = describe_all(udid)
+    cx, cy = round(0.5 * w), round(0.5 * h)
+    rc, _, err = b_tap(chosen, udid, cx, cy, w, h, None)
+    print("center tap via %s at (%d,%d): rc=%d%s"
+          % (chosen, cx, cy, rc, (" err=" + err.strip()) if err.strip() else ""))
+    after = describe_all(udid)
+    if before is None or after is None:
+        print("readback: UNAVAILABLE — idb/baguette describe could not snapshot the tree "
+              "(install fb-idb for the readback oracle).")
+    elif before != after:
+        print("readback: PASS — accessibility tree CHANGED after the tap (input is landing).")
+    else:
+        print("readback: INCONCLUSIVE — tree unchanged. Either the tap hit nothing "
+              "interactive, or it was silently dropped. Re-run on a screen with a "
+              "tappable control to disambiguate.")
+    if chosen == "idb" and major is not None and major >= 26:
+        print("NOTE: idb input is known-broken on iOS 26; an exit-0 tap can still be "
+              "silently dropped. Use baguette: %s" % INSTALL_HINT["baguette"])
+
+
+def _baguette_input_proc(udid):
+    return subprocess.Popen(["baguette", "input", "--udid", udid],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+
+def _serve_baguette(udid, w, h):
+    holder = {"p": _baguette_input_proc(udid)}
+
+    def send(obj):
+        p = holder["p"]
+        if p.poll() is not None:
+            holder["p"] = p = _baguette_input_proc(udid)
+        try:
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            holder["p"] = p = _baguette_input_proc(udid)
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+        for line in p.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                a = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(a, dict) and "ok" in a:
+                return a
+        return {"ok": False, "error": "baguette input closed without ack"}
+
+    try:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                g = json.loads(raw)
+                t = g["type"]
+                if t == "tap":
+                    a = send({"type": "tap", "x": round(g["fx"] * w), "y": round(g["fy"] * h),
+                              "width": w, "height": h})
+                elif t == "swipe":
+                    a = send({"type": "swipe",
+                              "startX": round(g["fx"] * w), "startY": round(g["fy"] * h),
+                              "endX": round(g["fx2"] * w), "endY": round(g["fy2"] * h),
+                              "width": w, "height": h})
+                elif t == "text":
+                    a = send({"type": "type", "text": g.get("s", "")})
+                elif t == "key":
+                    name = HID_TO_BAGUETTE.get(int(g.get("hid", -1)))
+                    a = (send({"type": "key", "code": name}) if name
+                         else {"ok": False, "error": "unmapped key hid %s" % g.get("hid")})
+                else:
+                    a = {"ok": False, "error": "unknown gesture %r" % t}
+            except (KeyError, TypeError, ValueError) as e:
+                a = {"ok": False, "error": "bad gesture: %s" % e}
+            sys.stdout.write(json.dumps(a) + "\n")
+            sys.stdout.flush()
+    finally:
+        p = holder["p"]
+        if p.poll() is None:
+            p.terminate()
+
+
+def _serve_generic(udid, w, h, backend):
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            g = json.loads(raw)
+            t = g["type"]
+            if t == "tap":
+                rc, _o, err = b_tap(backend, udid, round(g["fx"] * w), round(g["fy"] * h), w, h, None)
+            elif t == "swipe":
+                rc, _o, err = b_swipe(backend, udid, round(g["fx"] * w), round(g["fy"] * h),
+                                      round(g["fx2"] * w), round(g["fy2"] * h), w, h, None)
+            elif t == "text":
+                rc, _o, err = b_text(backend, udid, g.get("s", ""))
+            elif t == "key":
+                rc, _o, err = b_key(backend, udid, int(g.get("hid", -1)))
+            else:
+                rc, err = 2, "unknown gesture %r" % t
+            a = {"ok": True} if rc == 0 else {"ok": False, "error": (err or "").strip()}
+        except (KeyError, TypeError, ValueError) as e:
+            a = {"ok": False, "error": "bad gesture: %s" % e}
+        sys.stdout.write(json.dumps(a) + "\n")
+        sys.stdout.flush()
+
+
+def cmd_serve(udid, screen, backend_req):
+    backend = choose_backend(udid, backend_req)
+    require_backend(backend)
+    w, h = need_screen(udid, screen)
+    if backend == "baguette":
+        _serve_baguette(udid, w, h)
+    else:
+        _serve_generic(udid, w, h, backend)
+
+
+def cmd_stream(udid, fmt, fps, scale, _backend_req):
+    if not which("idb"):
+        fail("idb (fb-idb) is required for video-stream; install: pipx install fb-idb")
+    argv = ["idb", "video-stream", "--udid", udid, "--format", fmt, "--fps", str(fps)]
+    if scale and scale > 1:
+        argv += ["--scale-factor", str(round(1.0 / scale, 3))]
+    os.execvp("idb", argv)
+
+
+def main():
+    _augment_path()
+    ap = argparse.ArgumentParser(prog="mb-input", description="Simbr Mac-side input backend")
+    sub = ap.add_subparsers(dest="verb", required=True)
+
+    def coords(p):
+        p.add_argument("--udid", required=True)
+        p.add_argument("--screen", default=None, help="device size WIDTHxHEIGHT in points (else auto-resolved)")
+        p.add_argument("--backend", default="auto",
+                       choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    t = sub.add_parser("tap"); coords(t)
+    t.add_argument("fx", type=float); t.add_argument("fy", type=float)
+    t.add_argument("--duration", type=float, default=None)
+
+    s = sub.add_parser("swipe"); coords(s)
+    for name in ("fx1", "fy1", "fx2", "fy2"):
+        s.add_argument(name, type=float)
+    s.add_argument("--duration", type=float, default=None)
+
+    tx = sub.add_parser("text")
+    tx.add_argument("--udid", required=True)
+    tx.add_argument("--backend", default="auto",
+                    choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    k = sub.add_parser("key")
+    k.add_argument("hid", type=int)
+    k.add_argument("--udid", required=True)
+    k.add_argument("--backend", default="auto",
+                   choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    d = sub.add_parser("describe")
+    d.add_argument("--udid", required=True)
+    d.add_argument("--screen", default=None)
+
+    c = sub.add_parser("caps")
+    c.add_argument("--udid", required=True)
+
+    st = sub.add_parser("selftest")
+    st.add_argument("--udid", required=True)
+    st.add_argument("--screen", default=None)
+    st.add_argument("--backend", default="auto",
+                    choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    sv = sub.add_parser("serve")
+    sv.add_argument("--udid", required=True)
+    sv.add_argument("--screen", default=None)
+    sv.add_argument("--backend", default="auto",
+                    choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    sm = sub.add_parser("stream")
+    sm.add_argument("--udid", required=True)
+    sm.add_argument("--format", default="h264", choices=["h264", "mjpeg"])
+    sm.add_argument("--fps", type=int, default=30)
+    sm.add_argument("--scale", type=int, default=1)
+    sm.add_argument("--backend", default="auto",
+                    choices=["auto", "baguette", "idb", "axe", "simctl"])
+
+    a = ap.parse_args()
+
+    if a.verb == "caps":
+        return cmd_caps(a.udid)
+    if a.verb == "selftest":
+        return cmd_selftest(a.udid, a.screen, a.backend)
+    if a.verb == "describe":
+        w, h = need_screen(a.udid, a.screen)
+        print("%dx%d" % (w, h))
+        return
+    if a.verb == "serve":
+        return cmd_serve(a.udid, a.screen, a.backend)
+    if a.verb == "stream":
+        return cmd_stream(a.udid, a.format, a.fps, a.scale, a.backend)
+
+    backend = choose_backend(a.udid, a.backend)
+
+    if a.verb == "tap":
+        require_backend(backend)
+        w, h = need_screen(a.udid, a.screen)
+        emit(b_tap(backend, a.udid, round(a.fx * w), round(a.fy * h), w, h, a.duration))
+    elif a.verb == "swipe":
+        require_backend(backend)
+        w, h = need_screen(a.udid, a.screen)
+        emit(b_swipe(backend, a.udid, round(a.fx1 * w), round(a.fy1 * h),
+                     round(a.fx2 * w), round(a.fy2 * h), w, h, a.duration))
+    elif a.verb == "text":
+        require_backend(backend)
+        s_in = sys.stdin.read()
+        emit(b_text(backend, a.udid, s_in))
+    elif a.verb == "key":
+        require_backend(backend)
+        emit(b_key(backend, a.udid, a.hid))
+
+
+if __name__ == "__main__":
+    main()

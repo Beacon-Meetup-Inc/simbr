@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Fake lsof for `lsof -a -p <pid> -d cwd -Fn`: prints the working folder that
+# $FAKE_STATE/procs gives <pid> ("<pid><TAB><name><TAB><cwd>"), in -F form.
+# A cwd of "-" stands for one lsof cannot read (prints nothing).
+pid=""
+while [ $# -gt 0 ]; do [ "$1" = "-p" ] && { pid="$2"; shift; }; shift; done
+[ -n "$pid" ] && [ -f "$FAKE_STATE/procs" ] || exit 1
+while IFS=$'\t' read -r p _name cwd; do
+  [ "$p" = "$pid" ] || continue
+  [ "$cwd" = "-" ] && exit 1
+  printf 'p%s\nn%s\n' "$p" "$cwd"; exit 0
+done < "$FAKE_STATE/procs"
+exit 1

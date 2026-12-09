@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Fake macOS sysctl. FAKE_SWAP_USED_MB controls swap fullness (total = 4096M).
+[ "${1:-}" = "-n" ] && shift
+case "${1:-}" in
+  vm.swapusage)       echo "total = 4096.00M  used = ${FAKE_SWAP_USED_MB:-4000}.00M  free = 96.00M  (encrypted)" ;;
+  kern.maxprocperuid) echo 4000 ;;
+  *)                  exit 1 ;;
+esac

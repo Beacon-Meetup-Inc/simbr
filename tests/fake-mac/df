@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Fake macOS df. FAKE_DF_AVAIL_KB sets the "Available" column (KB) the guard reads;
+# FAKE_DF_BROKEN=1 prints nothing parseable (a probe failure).
+# FAKE_DF_CAPACITY_KB=<n> instead makes the disk real-ish: Available = n minus what
+# the fake Mac's $HOME holds right now, so deleting files there frees "disk".
+[ "${FAKE_DF_BROKEN:-0}" = "1" ] && { echo "df: unavailable"; exit 1; }
+avail="${FAKE_DF_AVAIL_KB:-104857600}"
+if [ -n "${FAKE_DF_CAPACITY_KB:-}" ]; then
+  avail=$(( FAKE_DF_CAPACITY_KB - $(du -sk "$HOME" 2>/dev/null | awk '{print $1}') ))
+fi
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/disk3s5 482797652 0 ${avail} 1% /System/Volumes/Data"

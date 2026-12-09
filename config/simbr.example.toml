@@ -1,0 +1,76 @@
+# Simbr user configuration (~/.simbr/config.toml)
+# `simbr init` / `simbr setup` creates this file for you.
+#
+# Your WSL2/Linux ext4 tree is the single source of truth. Simbr mirrors it
+# one-way to a Mac-local workspace and runs Apple/Android toolchain commands
+# there. Team-shared project settings (extra sync ignores, reverse-pull outputs,
+# worktrees_dir, disk build dirs) can live in an optional `<repo>/.simbr.toml`
+# committed to your repository; values in this file override `.simbr.toml`.
+
+[mac.default]
+host          = "studio.local"      # mDNS name (e.g. studio.local) or static IP/hostname
+user          = "simbr"             # dedicated, non-admin service account on the Mac
+ssh_port      = 22
+identity      = "~/.simbr/id_ed25519"
+# Where Simbr keeps synced working copies on the Mac (created on first sync):
+mac_workspace = "/Users/simbr/simbr-workspaces"
+adb_port      = 5037                # localhost-only adb server port on the Mac
+
+[workspace]
+# WSL2/Linux ext4 path that is your single source of truth.
+# MUST NOT live under /mnt/ — `simbr doctor` hard-fails if it does
+# (inotify does not fire on /mnt/c, so sync degrades to slow polling and git is
+#  5-25x slower there).
+local_root    = "~/projects/myapp"
+# Logical name; becomes the Mutagen session prefix (`mb-<name>`) and Mac subdir.
+name          = "myapp"
+# Relative directory where git worktrees live (optional; default ".worktrees").
+# Each worktree under this dir gets its own on-demand Mutagen session.
+# worktrees_dir = ".worktrees"
+# Optional subdirectory used by `simbr make` when invoked outside the workspace:
+# make_dir      = "mobile"
+
+[transport]
+control_persist       = "10m"       # keep the warm SSH master alive this long when idle
+server_alive_interval = 5           # heartbeat seconds
+max_sessions          = 30          # informational — set MaxSessions in Mac sshd_config
+
+[shims]
+# Tool names that get transparently forwarded to the Mac when on PATH.
+remote_tools = ["xcodebuild", "xcrun", "simctl", "swift", "swiftc", "pod", "fastlane", "xcbeautify", "xcpretty"]
+# Of those, tools needing a real TTY (prompts / colored interactive UIs).
+interactive  = ["pod", "fastlane"]
+
+[sync]
+# Optional extra Mutagen ignore patterns (appended to Simbr's built-in defaults).
+# Supports `!` negations; merged with `<repo>/.simbr.toml` if present.
+# extra_ignores = ["**/test-results", "!**/keep-me.json"]
+
+[disk]
+# Relative build-output directories inside each mirror that `reclaim-disk` and
+# pre-build self-heal may prune (iOS *.xcarchive release archives are always kept).
+# build_dirs        = [".build", "mobile/.build"]
+# mirror_build_dirs = [".build", "build", "mobile/.build", "mobile/shared/build", "mobile/android/app/build"]
+
+[android]
+# Optional default Android emulator/device for `simbr android`:
+# Accepts `avd:<name>`, `emu:<name>`, bare AVD name, `emulator-NNNN`, or serial.
+# default_target = "Pixel_9_Pro"
+# Or read from a project env file (checked in order):
+# env_file       = "mobile/.env.local"
+# env_keys       = ["DEFAULT_ANDROID_SIMULATOR", "DEFAULT_ANDROID"]
+
+[reverse_pull]
+# After `simbr make <target>` succeeds, pull Mac-generated outputs back to your
+# local checkout (worktree-aware). Paths are relative to the checkout root; a
+# trailing slash copies a directory's contents. Simbr ships NO defaults —
+# configure here or in `<repo>/.simbr.toml`:
+#
+#   tokens           = ["android/app/.../Tokens.kt", "ios/.../Tokens.swift"]
+#   generate-strings = ["android/app/src/main/res/values/strings.xml", "ios/Localizable.xcstrings"]
+#   export-spec      = ["openapi-spec.json"]
+#
+# Many build targets emitting one shared generated tree:
+#
+#   codegen_targets  = ["compile-shared", "build-android", "build-ios"]
+#   codegen_paths    = ["shared/build/generated/openapi/"]

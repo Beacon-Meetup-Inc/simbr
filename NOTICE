@@ -1,0 +1,15 @@
+Simbr
+Copyright 2026 Beacon Meetup, Inc.
+
+This product is licensed under the Apache License, Version 2.0 (the "License");
+you may not use this product except in compliance with the License. You may obtain
+a copy of the License in the LICENSE file in this repository or at
+http://www.apache.org/licenses/LICENSE-2.0.
+
+Simbr bundles and redistributes no third-party or Apple software. It invokes
+separately-installed tools (idb, scrcpy, baguette, Mutagen, adb, Xcode, etc.); see
+DEPENDENCIES.md and LEGAL.md.
+
+"Mac", "macOS", "Xcode", and "Apple" are trademarks of Apple Inc. Simbr is an
+independent project and is not affiliated with, endorsed by, or sponsored by Apple
+Inc.

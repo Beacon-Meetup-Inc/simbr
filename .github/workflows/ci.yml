@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Mutagen (verified SHA-256)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/mutagen-io/mutagen/releases/download/v0.18.1/mutagen_linux_amd64_v0.18.1.tar.gz" -o /tmp/mutagen.tar.gz
+          echo "7735286c778cc438418209f24d03a64f3a0151c8065ef0fe079cfaf093af6f8f  /tmp/mutagen.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/mutagen.tar.gz -C "$HOME/.local/bin" mutagen mutagen-agents.tar.gz
+          chmod +x "$HOME/.local/bin/mutagen"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Lint shell and Python
+        run: make lint
+
+      - name: Run regression test suite
+        run: make test

@@ -1,0 +1,1093 @@
+#!/usr/bin/env bash
+# Simbr — make a remote Mac feel local for Windows/WSL mobile developers.
+# See README.md and ARCHITECTURE.md. This is the Windows/WSL/Linux-side CLI.
+set -uo pipefail
+
+# Resolve our real location even when invoked through a PATH symlink
+# (e.g. ~/.local/bin/simbr -> /path/to/simbr/bin/simbr).
+_mb_src="${BASH_SOURCE[0]}"
+while [ -L "$_mb_src" ]; do
+  _mb_dir="$(cd "$(dirname "$_mb_src")" && pwd)"
+  _mb_src="$(readlink "$_mb_src")"
+  case "$_mb_src" in /*) ;; *) _mb_src="$_mb_dir/$_mb_src";; esac
+done
+MB_ROOT="$(cd "$(dirname "$_mb_src")/.." && pwd)"
+export MB_ROOT
+# shellcheck source=../lib/common.sh
+. "$MB_ROOT/lib/common.sh"
+. "$MB_ROOT/lib/lock.sh"
+. "$MB_ROOT/lib/ssh.sh"
+. "$MB_ROOT/lib/sync.sh"
+. "$MB_ROOT/lib/doctor.sh"
+. "$MB_ROOT/lib/disk.sh"
+. "$MB_ROOT/lib/orphans.sh"
+. "$MB_ROOT/lib/shims.sh"
+
+usage() {
+  cat <<EOF
+Simbr $(cat "$MB_ROOT/VERSION" 2>/dev/null) — transparent remote-Mac bridge for Windows/WSL mobile dev
+
+USAGE: simbr <command> [options]
+
+SETUP
+  setup [--host H --user U --local-root P --name N] [--no-baguette]
+                          First-time bring-up (recommended): install Mutagen, pair
+                          (you authorize the key once), install the Mac agent +
+                          baguette, start sync, run preflight. Prompts for anything
+                          not given.
+  init [--host H --user U --local-root P --name N] [--copy-id]
+                          Lower-level: create config + keypair + ssh_config; guide key install.
+  doctor                  Preflight: ext4 mandate, SSH, Mac toolchain, process count,
+                          free disk (+ truncated .pcm module cache repair), sync health
+                          and drift.
+  upgrade-agent           Push/refresh the Mac-side agent (~/.simbr-agent) over SSH.
+  shims install|uninstall Generate PATH shims so xcodebuild/pod/... run on the Mac.
+
+WORK
+  exec <tool> [args...]   Run a Mac toolchain command transparently (used by shims).
+  make <target> [VAR=val] Run a Makefile target on the Mac: serialize via the per-Mac
+                          build lock, reap dead-owner builds, self-heal low disk/RAM,
+                          sync source, run it there (true exit + Ctrl-C), open the
+                          sim/emulator stream for run/ui targets, pull configured
+                          generated outputs back, and pause sync when idle.
+  logs [latest|<name>]    Read Mac-side build logs (.build-logs stays on the Mac).
+                          No arg = list newest-first; latest = newest; <name> = newest
+                          matching <name>. Pipes cleanly: simbr logs build-ios | tail
+  pull <path>...          Pull specific Mac-side files or dirs (trailing /) back to
+                          this checkout (worktree-aware).
+  sync start|flush|status|stop|restart|drift|pause|resume|gc|migrate|where
+                          Manage selective one-way Mutagen sync (local -> Mac). One
+                          session per tree (root + each worktree under workspace.worktrees_dir),
+                          resumed on use and auto-paused when idle.
+  ios   [--udid U] [--browser|--app|--print] [--port P] [--list] [--stop]
+                          Open the iOS Simulator via baguette's web UI over a dedicated
+                          self-healing SSH tunnel (live video + drag/pinch/keyboard).
+                          Default = reused chromeless app window; --stop tears down.
+  android [--serial S] [--list]
+                          Open an Android Emulator window on Windows/Linux (scrcpy).
+  bench android           Measure software-side input round-trip latency.
+
+  Env: MB_NO_WINDOW=1     Skip auto-opening local sim/emulator windows after run targets
+                          (build + sync still happen; stream URL is printed).
+
+RESOURCES & SAFETY
+  cleanup [--ios|--android|--all] [--force]
+                          Reclaim Mac memory: shut down unclaimed simulators, stop
+                          Gradle daemons, delete unavailable sim clones, reap orphaned
+                          helpers. Default spares the Android emulator; --all covers both.
+  reclaim-disk [--dry-run] | --auto [--dry-run] | --mirror <worktree> [--over-gb N] [--dry-run]
+                          Free Mac disk by deleting rebuildable outputs only (DerivedData,
+                          iOS DeviceSupport, shut-down sim symbol caches & XCTest attachments,
+                          mirror build dirs preserving *.xcarchive, deleted worktree mirrors).
+  orphans [--stop [<token> [--force]]]
+                          List or stop this PC's Mac builds whose owner process died
+                          (reboot, WSL restart, SIGKILL). Every make/exec auto-reaps first.
+  claims                  List active device ownership claims on the Mac.
+  claim [ios|android] [<id>...] [--refresh SECS]
+                          Mark device(s) IN USE so automatic reclamation/cleanup skips them.
+  release [<id>...]       Drop device claims (no id = every claim owned by this workspace).
+  stop                    Cleanly shut down local background state (stream tunnel, idle
+                          sync sessions, workspace claims, SSH ControlMaster).
+
+MISC
+  ssh [--sync] [args...]  Raw ssh to the Mac over the warm master. No file sync unless
+                          --sync (or MB_SSH_SYNC=1), which flushes best-effort first.
+  status                  Show transport, stream tunnel, build lock, and sync state.
+  version | help
+EOF
+}
+
+# ---- exec: the transparent command proxy -----------------------------------
+cmd_exec() {
+  [ $# -ge 1 ] || die "usage: simbr exec <tool> [args...]"
+  load_profile
+  local tool="$1"; shift
+
+  # `exec` runs ONE tool with argv — the wire form deliberately does no shell
+  # parsing on the Mac (injection-proof). Reject shell strings up front.
+  case "$tool" in
+    *' '*|*'&&'*|*'||'*|*';'*|*'|'*|*'>'*|*'<'*|*'$('*|*'`'*)
+      die "simbr exec takes a tool and its args, not a shell string — it does
+     not run a shell on the Mac. Wrap it yourself:
+       simbr exec bash -c '<your command line>'
+     (or use \`simbr ssh '<command line>'\` for a plain remote shell).
+     Got: $tool" ;;
+  esac
+
+  local interactive=0 t
+  for t in $(cfg_or shims.interactive ""); do [ "$t" = "$tool" ] && interactive=1; done
+
+  local mac_cwd; mac_cwd="$(mac_path_for "$PWD")"
+  if [ -z "$mac_cwd" ]; then
+    warn "CWD ($PWD) is outside workspace ($MB_LOCAL_ROOT); using Mac project root"
+    mac_cwd="$MB_MAC_PROJECT"
+  fi
+
+  local -a targs=(); local a
+  for a in "$@"; do targs+=("$(translate_arg "$a")"); done
+
+  mb_ssh_ensure
+  mb_reap_orphans
+  mb_sync_begin
+
+  local token; token="$(mb_run_token mb)"
+  local agent; agent="$(mb_agent_path)"
+  local mode; mode=$([ $interactive -eq 1 ] && echo pty || echo pipe)
+  local b64; b64="$(mb_b64payload "$mode" "$token" "$mac_cwd" "$tool" "${targs[@]}")"
+
+  if [ $interactive -eq 1 ]; then
+    mb_ssh_tt "$agent runb64 $b64"; return $?
+  fi
+
+  local ssh_rc=0
+  _mb_fwd_sig() { mb_ssh "$agent kill $token" </dev/null >/dev/null 2>&1 || true; }
+  trap '_mb_fwd_sig' INT TERM
+  mb_ssh "$agent runb64 $b64" || ssh_rc=$?
+  trap - INT TERM; unset -f _mb_fwd_sig 2>/dev/null || true
+
+  local code; code="$(mb_ssh "$agent exitcode $token" </dev/null 2>/dev/null)"
+  if [[ "$code" =~ ^[0-9]+$ ]]; then return "$code"; fi
+  warn "could not read remote exit code (transport issue?); using ssh status $ssh_rc"
+  return "$ssh_rc"
+}
+
+# ---- make: run workspace Makefile targets on the Mac ------------------------
+# Target classifications have sensible defaults and can be customized per project
+# in <repo>/.simbr.toml or ~/.simbr/config.toml under [make].
+mb_make_disk_exempt_targets()    { cfg_or make.disk_exempt_targets "clean clean-ios relink-ios"; }
+mb_make_lock_free_targets()      { cfg_or make.lock_free_targets "help logs-ios logs-ios-all logs-android logs-android-all"; }
+mb_make_pty_targets()            { cfg_or make.pty_targets "setup ios-select-defaults android-select-defaults"; }
+mb_make_ios_targets()            { cfg_or make.ios_targets "run-ios run-ios-simulator run-stable-ios run-ios-stable test-ui-smoke-ios test-ui-smoke-ios-simulator"; }
+mb_make_android_targets()        { cfg_or make.android_targets "run-android run-android-simulator run-stable-android run-android-stable test-ui-smoke-android test-ui-smoke-android-simulator"; }
+mb_make_sync_pause_targets()     { cfg_or make.sync_pause_targets "publish-beta publish-beta-ios publish-beta-android archive-beta-ios upload-beta-ios"; }
+mb_make_device_launch_targets()  { cfg_or make.device_launch_targets "run-ios-simulator-no-build relaunch-ios relaunch-android"; }
+
+mb_goals_all_in() { # mb_goals_all_in "<space list>" <goals...>
+  local list=" $1 " g; shift
+  for g in "$@"; do case "$list" in *" $g "*) ;; *) return 1;; esac; done
+  return 0
+}
+mb_goals_disk_exempt() { mb_goals_all_in "$(mb_make_disk_exempt_targets)" "$@"; }
+mb_goals_lock_free()   { mb_goals_all_in "$(mb_make_lock_free_targets)" "$@"; }
+
+# Config-driven reverse channel: pull Mac-generated outputs listed under
+# [reverse_pull] in ~/.simbr/config.toml or <repo>/.simbr.toml.
+#   reverse_pull.<target>        = ["path", ...]
+#   reverse_pull.codegen_targets = ["build-ios", ...]
+#   reverse_pull.codegen_paths   = ["shared/build/generated/openapi/"]
+mb_pull_for() {
+  local target="$1" t
+  local -a paths=() cp=()
+  while IFS= read -r t; do [ -n "$t" ] && paths+=("$t"); done < <(cfg_lines "reverse_pull.$target" 2>/dev/null || true)
+  [ "${#paths[@]}" -gt 0 ] && mb_pull "${paths[@]}"
+  while IFS= read -r t; do [ -n "$t" ] && cp+=("$t"); done < <(cfg_lines reverse_pull.codegen_paths 2>/dev/null || true)
+  if [ "${#cp[@]}" -gt 0 ]; then
+    local ct; ct="$(cfg_or reverse_pull.codegen_targets "")"
+    for t in $ct; do [ "$t" = "$target" ] && { mb_pull "${cp[@]}"; break; }; done
+  fi
+}
+
+cmd_make() {
+  if [ "$(uname -s)" = "Darwin" ]; then exec make "$@"; fi   # native passthrough
+  load_profile
+
+  # Goal names only (strip flags + VAR=val) for routing-policy lookup.
+  local -a goals=(); local a
+  for a in "$@"; do case "$a" in -*|*=*) ;; *) goals+=("$a");; esac; done
+  [ "${#goals[@]}" -gt 0 ] || goals=(help)
+
+  local want_pty=0 win="" pause_sync=0 hand_over=0 g
+  for g in "${goals[@]}"; do
+    case " $(mb_make_pty_targets) "            in *" $g "*) want_pty=1;;   esac
+    case " $(mb_make_ios_targets) "            in *" $g "*) win=ios;;      esac
+    case " $(mb_make_android_targets) "        in *" $g "*) win=android;;  esac
+    case " $(mb_make_sync_pause_targets) "     in *" $g "*) pause_sync=1;; esac
+    case " $(mb_make_device_launch_targets) "  in *" $g "*) hand_over=1;;  esac
+  done
+
+  local mac_cwd; mac_cwd="$(mac_path_for "$PWD")"
+  if [ -z "$mac_cwd" ]; then
+    mac_cwd="$MB_MAC_PROJECT${MB_MAKE_DIR:+/$MB_MAKE_DIR}"
+  fi
+
+  local plat; plat="$(mb_goal_platform "${goals[@]}")"
+
+  # Serialize concurrent Mac builds from this workstation (unless lock-free or opted out).
+  if ! mb_goals_lock_free "${goals[@]}"; then
+    mb_build_lock_acquire "make ${goals[*]}" || return $?
+  fi
+  trap 'mb_sync_release; mb_build_lock_release' EXIT
+
+  mb_ssh_ensure
+  mb_reap_orphans
+  mb_disk_self_heal "$(mb_mirror_root_for "$mac_cwd")"
+  if ! mb_check_disk_space; then
+    if mb_goals_disk_exempt "${goals[@]}"; then warn "running anyway: ${goals[*]} only deletes build outputs."
+    else die "build not started: the Mac is out of disk space (see above)."; fi
+  fi
+  mb_check_proc_pressure
+  mb_check_mem_pressure "$plat"
+  mb_require_quiet_mac || die "build not started: another build is still running on the Mac (see above)."
+
+  mb_sync_target
+  local _sync_rc=0; mb_sync_acquire || _sync_rc=$?
+  if [ "$_sync_rc" -eq 0 ]; then
+    if [ "$MB_SYNC_FROZEN" = 1 ]; then
+      warn "not flushing: a publish/archive run holds $MB_SYNC_NAME paused — the Mac builds its copy as of that run's start"
+    else
+      info "flushing source → Mac ($MB_SYNC_NAME) ..."
+      if ! mb_sync_flush_ready; then
+        mb_note_interference "the source sync to the Mac could not flush for ${MB_SYNC_READY_WAIT_S:-90}s (Mutagen session not ready)"
+        die "sync flush failed"
+      fi
+    fi
+    if [ "$pause_sync" -eq 1 ]; then
+      info "pausing one-way sync for: ${goals[*]} (the replica watch loop would clobber in-flight archive files) ..."
+      mb_sync_freeze || warn "could not pause $MB_SYNC_NAME for this run"
+    fi
+    mb_sync_gc || true
+  else
+    mb_sync_unavailable "$_sync_rc" note
+  fi
+
+  # MB_REMOTE=1 stops any GNUmakefile routing shim from recursing and signals
+  # Mac-side recipes that Simbr owns simulator window streaming.
+  local agent; agent="$(mb_agent_path)"
+  local token; token="$(mb_run_token mbmk)"
+  local mode;  mode=$([ "$want_pty" -eq 1 ] && echo pty || echo pipe)
+  local b64;   b64="$(mb_b64payload "$mode" "$token" "$mac_cwd" make "$@" MB_REMOTE=1)"
+
+  # Leave-as-found simulator guard for non-interactive iOS builds.
+  local sim_guard=0 sims_before=""
+  [ -z "$win" ] && [ "$hand_over" -eq 0 ] && [ "$plat" = "ios" ] && sim_guard=1
+  [ "$sim_guard" -eq 1 ] && sims_before="$(mb_ssh 'xcrun simctl list devices booted 2>/dev/null | grep -oE "[0-9A-Fa-f-]{36}" | sort' </dev/null 2>/dev/null)"
+
+  info "make ${goals[*]} → $MB_USER@$MB_HOST:$mac_cwd"
+  local rc=0 ssh_rc code=""
+  if [ "$want_pty" -eq 1 ]; then
+    mb_ssh_tt "$agent runb64 $b64"; rc=$?; ssh_rc=$rc
+  else
+    _mb_mk_sig() { mb_ssh "$agent kill $token" </dev/null >/dev/null 2>&1 || true; }
+    trap '_mb_mk_sig' INT TERM
+    mb_ssh "$agent runb64 $b64" 2>&1 | mb_logpath_filter; rc="${PIPESTATUS[0]}"; ssh_rc=$rc
+    trap - INT TERM; unset -f _mb_mk_sig 2>/dev/null || true
+    code="$(mb_ssh "$agent exitcode $token" </dev/null 2>/dev/null)"
+    [[ "$code" =~ ^[0-9]+$ ]] && rc="$code"
+  fi
+  mb_note_build_interference "$ssh_rc" "$code" "$rc"
+
+  if [ "$rc" -eq 0 ]; then
+    for g in "${goals[@]}"; do mb_pull_for "$g"; done
+  fi
+
+  # Leave-as-found, minus one: shut down spare simulators THIS build booted,
+  # keeping one warm for the next build to reuse and respecting live claims.
+  if [ "$sim_guard" -eq 1 ]; then
+    local sims_after new spare n_new n_spare
+    sims_after="$(mb_ssh 'xcrun simctl list devices booted 2>/dev/null | grep -oE "[0-9A-Fa-f-]{36}" | sort' </dev/null 2>/dev/null)"
+    new="$(comm -13 <(printf '%s\n' "$sims_before") <(printf '%s\n' "$sims_after") 2>/dev/null)"
+    if [ -n "$new" ]; then
+      spare="$(mb_build_sweep_targets "$sims_before" "$sims_after")"
+      # shellcheck disable=SC2086
+      n_new="$(printf '%s\n' $new | wc -w | tr -d " ")"
+      # shellcheck disable=SC2086
+      n_spare="$(printf '%s\n' $spare | wc -w | tr -d " ")"
+      if [ -z "$spare" ]; then
+        info "leaving the simulator this build booted running — the next build reuses it instead of cold-booting (free it with: simbr cleanup --ios)."
+      else
+        info "shutting down $n_spare of the $n_new simulator(s) this build booted — keeping one up for the next build to reuse ..."
+        # shellcheck disable=SC2086
+        mb_shutdown_unclaimed ios $spare
+      fi
+    fi
+  fi
+
+  if [ "$rc" -eq 0 ] && [ -n "$win" ]; then mb_claim_active_devices "$win"
+  elif [ "$rc" -eq 0 ] && [ "$hand_over" -eq 1 ] && [ -n "$plat" ]; then mb_claim_sole_active_device "$plat"; fi
+
+  if [ "$rc" -ne 0 ] && [ "${MB_MEM_FLOOR_HELD:-0}" = "1" ]; then
+    warn "This build started with the Mac under memory pressure and one ${plat:-device} device left booted for reuse."
+    warn "  If the log stops mid-link, that is the OOM shape: free it and retry — simbr cleanup${plat:+ --$plat}"
+  fi
+
+  # Release sync + build locks BEFORE launching any local viewer window so a
+  # spawned browser/scrcpy process can never inherit lock fd 8 or fd 9.
+  mb_sync_release
+  mb_build_lock_release
+  trap - EXIT
+
+  if [ "$rc" -eq 0 ] && [ -n "$win" ]; then
+    if [ "${MB_NO_WINDOW:-0}" = "1" ]; then
+      info "MB_NO_WINDOW=1 — build done; not opening the $win stream window."
+    else
+      case "$win" in
+        ios)     info "opening iOS simulator stream ..."; cmd_ios || true ;;
+        android) info "opening Android emulator stream ..."
+                 mkdir -p "$MB_HOME"
+                 local _scrlog="$MB_HOME/scrcpy.log"
+                 ( cmd_android 8>&- 9>&- >"$_scrlog" 2>&1 & )
+                 info "  (scrcpy log: $_scrlog — if no window appears, read it)" ;;
+      esac
+    fi
+  fi
+
+  [ "$want_pty" -eq 1 ] || info "build logs on the Mac can be read anytime: 'simbr logs latest' (or 'simbr logs')"
+  return "$rc"
+}
+
+# Rewrites Mac-absolute `.build-logs/<file>.log` paths in build output into a
+# host-agnostic retrieval hint (`simbr logs <file>`).
+mb_logpath_filter() {
+  sed -uE "s#Build log: [^ ]*/\.build-logs/([^ )]+\.log)#Build log [on Mac, read: simbr logs \1]#g"
+}
+
+# ---- logs: read Mac-side build logs on demand -------------------------------
+cmd_logs() {
+  load_profile; mb_ssh_ensure
+  local lroot; lroot="$(mb_tree_root_for "$PWD")"
+  local dir; dir="$(mac_path_for "$lroot")/.build-logs"
+  local sub="${1:-list}"
+  case "$sub" in
+    list|ls)
+      mb_ssh "ls -t $(printf '%q' "$dir")/*.log 2>/dev/null | sed 's#.*/##'" </dev/null || true
+      ;;
+    latest)
+      mb_ssh "f=\$(ls -t $(printf '%q' "$dir")/*.log 2>/dev/null | head -1); \
+        if [ -n \"\$f\" ]; then echo \"== \$f ==\" >&2; cat \"\$f\"; \
+        else echo 'simbr: no build logs on the Mac yet' >&2; fi" </dev/null
+      ;;
+    *)
+      local pat="${sub%.log}"
+      case "$pat" in
+        ''|.|..|.*|*[!A-Za-z0-9._-]*)
+          die "logs: invalid log pattern '$sub' (use letters, digits, '.', '_', or '-')" ;;
+      esac
+      local _log_rc=0
+      mb_ssh "DIR=$(printf '%q' "$dir") PAT=$(printf '%q' "$pat") bash -s" <<'REMOTE' || _log_rc=$?
+f="$(ls -t "$DIR"/*"$PAT"*.log 2>/dev/null | head -1)"
+if [ -n "$f" ] && [ -f "$f" ]; then
+  echo "== $f ==" >&2
+  cat "$f"
+else
+  exit 3
+fi
+REMOTE
+      [ "$_log_rc" -eq 3 ] && { warn "no Mac build log matching '$pat'"; return 1; }
+      return "$_log_rc"
+      ;;
+  esac
+}
+
+# ---- init -------------------------------------------------------------------
+cmd_init() {
+  local host="" user="" local_root="" name="" mac_ws="" copyid=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --host)          [ $# -ge 2 ] || die "init: --host requires a value"; host="$2"; shift 2;;
+    --user)          [ $# -ge 2 ] || die "init: --user requires a value"; user="$2"; shift 2;;
+    --local-root)    [ $# -ge 2 ] || die "init: --local-root requires a value"; local_root="$2"; shift 2;;
+    --name)          [ $# -ge 2 ] || die "init: --name requires a value"; name="$2"; shift 2;;
+    --mac-workspace) [ $# -ge 2 ] || die "init: --mac-workspace requires a value"; mac_ws="$2"; shift 2;;
+    --copy-id)       copyid=1; shift;;
+    *) die "init: unknown option $1";;
+  esac; done
+
+  mkdir -p "$MB_HOME"; chmod 700 "$MB_HOME" 2>/dev/null || true
+  local fresh=0
+  if [ ! -f "$MB_CONFIG" ]; then
+    cp "$MB_ROOT/config/simbr.example.toml" "$MB_CONFIG"; fresh=1
+    chmod 600 "$MB_CONFIG" 2>/dev/null || true
+    if [ "$MB_PROFILE" != "default" ]; then
+      python3 - "$MB_CONFIG" "$MB_PROFILE" <<'PY'
+import sys
+p, prof = sys.argv[1], sys.argv[2]
+with open(p, encoding="utf-8") as fh: s = fh.read()
+s = s.replace("[mac.default]", f"[mac.{prof}]", 1)
+with open(p, "w", encoding="utf-8") as fh: fh.write(s)
+PY
+    fi
+    info "created $MB_CONFIG from template"
+  fi
+  [ -n "$host" ]       && _toml_set "mac.$MB_PROFILE" host          "$host"
+  [ -n "$user" ]       && _toml_set "mac.$MB_PROFILE" user          "$user"
+  if [ -n "$mac_ws" ]; then
+    _toml_set "mac.$MB_PROFILE" mac_workspace "$mac_ws"
+  elif [ "$fresh" -eq 1 ] && [ -n "$user" ]; then
+    _toml_set "mac.$MB_PROFILE" mac_workspace "/Users/$user/simbr-workspaces"
+  fi
+  [ -n "$local_root" ] && _toml_set "workspace"       local_root    "$local_root"
+  [ -n "$name" ]       && _toml_set "workspace"       name          "$name"
+  if [ "$fresh" -eq 1 ] && [ -z "$host" ]; then
+    warn "edit $MB_CONFIG (host, user, mac_workspace, workspace.local_root, workspace.name) then re-run: simbr init"
+    return 0
+  fi
+
+  load_profile
+  case "$MB_LOCAL_ROOT" in /mnt/*) die "workspace.local_root is under /mnt ($MB_LOCAL_ROOT). Move it to WSL2 ext4 (e.g. ~/projects) and re-run.";; esac
+
+  mb_make_keypair
+  mb_write_ssh_config
+  mb_ensure_ssh_include
+
+  local fp; fp="$(ssh-keyscan -p "$MB_SSH_PORT" -t ed25519 "$MB_HOST" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk 'NF{print $2; exit}')"
+  [ -n "$fp" ] && warn "verify this Mac host-key fingerprint out-of-band before trusting: $fp"
+
+  if [ "$copyid" -eq 1 ] && command -v ssh-copy-id >/dev/null; then
+    info "installing public key on $MB_USER@$MB_HOST ..."
+    ssh-copy-id -i "${MB_IDENTITY}.pub" -p "$MB_SSH_PORT" "$MB_USER@$MB_HOST" || warn "ssh-copy-id failed; install the key manually"
+  else
+    cat >&2 <<EOF
+
+${_C_CYN}Next: authorize this machine on the Mac.${_C_NC}
+Public key:
+$(cat "${MB_IDENTITY}.pub")
+
+Install it on the Mac (one of):
+    ssh-copy-id -i ${MB_IDENTITY}.pub ${MB_USER}@${MB_HOST}
+    # or append the line above to ~/.ssh/authorized_keys on the Mac
+
+Then install the Mac agent (on the Mac), and run:  simbr doctor
+EOF
+  fi
+}
+
+_toml_set() {
+  local section="$1" key="$2" val="$3" f="$MB_CONFIG"
+  python3 - "$f" "$section" "$key" "$val" <<'PY'
+import json, re, sys
+path, sect, key, val = sys.argv[1:5]
+with open(path, encoding="utf-8") as fh:
+    lines = fh.readlines()
+header = f"[{sect}]"
+pat = re.compile(rf"^[ \t]*{re.escape(key)}[ \t]*=")
+encoded = json.dumps(val)
+in_sect = False
+replaced = False
+out = []
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        in_sect = (stripped == header)
+    elif in_sect and not replaced and pat.match(line):
+        out.append(f"{key} = {encoded}\n")
+        replaced = True
+        continue
+    out.append(line)
+with open(path + ".tmp", "w", encoding="utf-8") as fh:
+    fh.writelines(out)
+import os
+os.replace(path + ".tmp", path)
+PY
+}
+
+# ---- setup: one-shot first-time bring-up ------------------------------------
+mb_setup_mac_agent() {
+  info "installing the Mac-side agent (exec-agent, mb-input, agent-gate) ..."
+  local tgz; tgz="$(mktemp)"
+  tar --exclude='__pycache__' --exclude='*.pyc' -czf "$tgz" -C "$MB_ROOT/mac-agent" .
+  if cat "$tgz" | mb_ssh 'rm -rf ~/.simbr-stage && mkdir -p ~/.simbr-stage && cat > ~/.simbr-stage/a.tgz && cd ~/.simbr-stage && tar -xzf a.tgz && bash install-mac-agent.sh && rm -rf ~/.simbr-stage' >/dev/null 2>&1; then
+    info "Mac agent installed"
+  else
+    warn "Mac agent install reported an issue — re-run: make agent-bundle && (on Mac) bash install-mac-agent.sh"
+  fi
+  rm -f "$tgz"
+}
+
+mb_setup_baguette() {
+  if mb_ssh 'command -v baguette >/dev/null 2>&1 || test -x /opt/homebrew/bin/baguette' </dev/null 2>/dev/null; then
+    info "baguette (iOS Simulator streamer) already installed on the Mac"; return 0
+  fi
+  warn "baguette (iOS Simulator streamer) is not on the Mac."
+  local ans=""
+  printf 'Install baguette now via Homebrew? builds from source, needs Apple Silicon + Xcode 26 [Y/n] ' >&2
+  read -r ans </dev/tty 2>/dev/null || ans=""
+  case "${ans:-y}" in
+    [Nn]*) warn "skipped — install later:  simbr ssh 'brew install tddworks/tap/baguette'"; return 0;;
+  esac
+  info "installing baguette on the Mac (a few minutes; it links Xcode frameworks) ..."
+  mb_ssh 'export PATH=/opt/homebrew/bin:$PATH; brew install tddworks/tap/baguette' </dev/null \
+    || warn "baguette install failed — install manually:  simbr ssh 'brew install tddworks/tap/baguette'"
+}
+
+cmd_setup() {
+  local host="" user="" local_root="" name="" mac_ws="" skip_baguette=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --host)          [ $# -ge 2 ] || die "setup: --host requires a value"; host="$2"; shift 2;;
+    --user)          [ $# -ge 2 ] || die "setup: --user requires a value"; user="$2"; shift 2;;
+    --local-root)    [ $# -ge 2 ] || die "setup: --local-root requires a value"; local_root="$2"; shift 2;;
+    --name)          [ $# -ge 2 ] || die "setup: --name requires a value"; name="$2"; shift 2;;
+    --mac-workspace) [ $# -ge 2 ] || die "setup: --mac-workspace requires a value"; mac_ws="$2"; shift 2;;
+    --no-baguette)   skip_baguette=1; shift;;
+    *) die "setup: unknown option $1";;
+  esac; done
+
+  info "Simbr first-time setup"
+  require_cmd ssh; require_cmd ssh-keygen
+  command -v rsync   >/dev/null 2>&1 || warn "rsync missing — reverse-pull of generated files won't work (e.g. sudo apt install rsync)"
+  command -v mutagen >/dev/null 2>&1 || { warn "Mutagen not found"; mb_install_mutagen || warn "auto-install failed; file sync stays off until Mutagen is installed"; }
+
+  local def_user; def_user="$(id -un 2>/dev/null || echo simbr)"
+  [ -n "$host" ]       || { printf 'Mac hostname or IP: ' >&2; read -r host </dev/tty 2>/dev/null || true; }
+  [ -n "$host" ]       || die "a Mac host is required — re-run: simbr setup --host <ip> --user <you>"
+  [ -n "$user" ]       || { printf 'Mac username [%s]: ' "$def_user" >&2; read -r user </dev/tty 2>/dev/null || true; user="${user:-$def_user}"; }
+  [ -n "$local_root" ] || { printf 'Project working dir on this machine [%s]: ' "$PWD" >&2; read -r local_root </dev/tty 2>/dev/null || true; local_root="${local_root:-$PWD}"; }
+  local_root="$(cd "$local_root" 2>/dev/null && pwd || printf '%s' "$local_root")"
+  [ -n "$name" ]       || name="$(basename "$local_root")"
+  local target_ws="${mac_ws:-/Users/$user/simbr-workspaces}"
+
+  info "pairing $user@$host  —  $local_root  ⇄  $target_ws/$name"
+  info "you will enter the Mac password ONCE to authorize this machine ..."
+  local -a init_args=(--host "$host" --user "$user" --local-root "$local_root" --name "$name" --copy-id)
+  [ -n "$mac_ws" ] && init_args+=(--mac-workspace "$mac_ws")
+  cmd_init "${init_args[@]}"
+
+  load_profile
+  mb_ssh_ensure
+  mb_ssh true </dev/null 2>/dev/null && info "SSH transport OK" \
+    || die "SSH not working yet — authorize the key on the Mac (the printed public key), then re-run: simbr setup"
+
+  mb_setup_mac_agent
+  [ "$skip_baguette" -eq 1 ] || mb_setup_baguette
+
+  if command -v mutagen >/dev/null 2>&1; then
+    info "starting one-way file sync (local → Mac) ..."; mb_sync_start || warn "sync start failed (run later: simbr sync start)"
+  fi
+
+  info "running preflight ..."; cmd_doctor || true
+
+  printf '\n%s✓ Simbr is set up.%s\n' "$_C_GRN" "$_C_NC" >&2
+  cat >&2 <<EOF
+  cd $local_root
+  simbr exec xcodebuild -version    # verify remote toolchain
+  simbr make build-ios              # run a Makefile target on the Mac
+  simbr ios                         # open the iOS Simulator stream anytime
+  simbr android                     # open the Android Emulator window
+EOF
+}
+
+# ---- ios: browser/window opening + dedicated supervised tunnel --------------
+_mb_valid_stream_url() {
+  [[ "$1" =~ ^http://localhost:[0-9]+/simulators(/[A-Za-z0-9._-]+)?$ ]]
+}
+
+_mb_open_browser() {
+  local url="$1"
+  _mb_valid_stream_url "$url" || die "refusing unexpected stream URL: $url"
+  if [ "${MB_NO_WINDOW:-0}" = "1" ]; then
+    info "MB_NO_WINDOW=1 — not opening a local window. Stream URL: $url"
+    return 0
+  fi
+  command -v wslview        >/dev/null 2>&1 && { wslview "$url"        8>&- 9>&- >/dev/null 2>&1 && return; }
+  command -v powershell.exe >/dev/null 2>&1 && { powershell.exe -NoProfile -Command "Start-Process '$url'" 8>&- 9>&- >/dev/null 2>&1 && return; }
+  command -v cmd.exe        >/dev/null 2>&1 && { cmd.exe /c start "" "$url" 8>&- 9>&- >/dev/null 2>&1 && return; }
+  command -v xdg-open       >/dev/null 2>&1 && { xdg-open "$url"       8>&- 9>&- >/dev/null 2>&1 && return; }
+  warn "couldn't auto-open a browser — open this URL manually: $url"
+}
+
+# Open a reused chromeless app window (Edge/Chrome --app into a dedicated
+# profile so its PID survives and can be focused on subsequent runs).
+_mb_open_window() {
+  local url="$1"
+  _mb_valid_stream_url "$url" || die "refusing unexpected stream URL: $url"
+  if [ "${MB_NO_WINDOW:-0}" = "1" ]; then
+    info "MB_NO_WINDOW=1 — not opening a local window. Stream URL: $url"
+    return 0
+  fi
+  command -v powershell.exe >/dev/null 2>&1 || { _mb_open_browser "$url"; return; }
+
+  local pidf="$MB_HOME/baguette-window.pid"
+
+  if [ "${MB_BAGUETTE_NEW_WINDOW:-0}" != "1" ] && [ -f "$pidf" ]; then
+    local pid; pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+    if [ -n "$pid" ] && powershell.exe -NoProfile -Command "
+        \$p = Get-Process -Id $pid -ErrorAction SilentlyContinue
+        if (\$p) { (New-Object -ComObject WScript.Shell).AppActivate([int]$pid) | Out-Null; exit 0 } else { exit 1 }
+      " 8>&- 9>&- >/dev/null 2>&1; then
+      info "reusing existing iOS Simulator window (pid $pid) — focused it"
+      return
+    fi
+  fi
+
+  local udd='$env:LOCALAPPDATA\simbr\baguette-window' b new=""
+  for b in msedge chrome; do
+    new="$(powershell.exe -NoProfile -Command "
+        try {
+          \$p = Start-Process $b -ArgumentList '--app=$url','--user-data-dir=$udd' -PassThru -ErrorAction Stop
+          \$p.Id
+        } catch { exit 1 }
+      " 8>&- 9>&- 2>/dev/null | tr -dc '0-9')"
+    [ -n "$new" ] && break
+  done
+
+  if [ -n "$new" ]; then
+    printf '%s' "$new" > "$pidf" 2>/dev/null || true
+    info "opened iOS Simulator window (pid $new) — future runs reuse it (force new: MB_BAGUETTE_NEW_WINDOW=1)"
+    return
+  fi
+  _mb_open_browser "$url"
+}
+
+# Dedicated baguette stream tunnel (NOT pinned on the disposable ControlMaster).
+# Uses a child-PID trap inside the supervisor so killing the supervisor cleanly
+# terminates its exact ssh forwarder (zero leaked ssh loops or pkill hazards),
+# and closes lock fds 8 and 9 so the daemon never pins build or sync locks.
+mb_baguette_fwd_pidfile() { echo "$MB_HOME/baguette-fwd.pid"; }
+
+mb_baguette_fwd_alive() {
+  local pidf; pidf="$(mb_baguette_fwd_pidfile)"
+  [ -f "$pidf" ] || return 1
+  local pid; pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+mb_baguette_fwd_ensure() {
+  local port="$1" pidf; pidf="$(mb_baguette_fwd_pidfile)"
+  if mb_baguette_fwd_alive; then
+    curl -s -o /dev/null "http://localhost:$port/simulators" 2>/dev/null && return 0
+    # Existing supervisor is wedged or pointed elsewhere — tear it down cleanly first
+    # so we never leak duplicate supervisor loops.
+    mb_baguette_fwd_stop "$port"
+  fi
+  rm -f "$pidf" 2>/dev/null || true
+  ssh -O cancel -L "127.0.0.1:$port:127.0.0.1:8421" "$MB_PROFILE" </dev/null >/dev/null 2>&1 || true
+
+  mkdir -p "$MB_HOME"
+  nohup bash -c '
+    port="$1"; profile="$2"; child=""
+    trap '\''[ -n "$child" ] && kill "$child" 2>/dev/null; exit 0'\'' TERM INT HUP
+    while :; do
+      ssh -N -T \
+          -o ControlMaster=no -o ControlPath=none \
+          -o ExitOnForwardFailure=yes \
+          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+          -L "127.0.0.1:$port:127.0.0.1:8421" "$profile" >/dev/null 2>&1 </dev/null &
+      child=$!
+      wait "$child" 2>/dev/null
+      child=""
+      sleep 2
+    done
+  ' _ "$port" "$MB_PROFILE" 8>&- 9>&- >/dev/null 2>&1 </dev/null &
+  local pid=$!
+  echo "$pid" > "$pidf" 2>/dev/null || true
+  disown "$pid" 2>/dev/null || true
+
+  local _
+  for _ in $(seq 1 25); do
+    kill -0 "$pid" 2>/dev/null || { warn "stream tunnel supervisor exited early (port $port busy?)"; return 1; }
+    curl -s -o /dev/null "http://localhost:$port/simulators" 2>/dev/null && return 0
+    sleep 0.2
+  done
+  return 0
+}
+
+mb_baguette_fwd_stop() {
+  local port="${1:-${MB_BAGUETTE_PORT:-8421}}" pidf; pidf="$(mb_baguette_fwd_pidfile)"
+  if [ -f "$pidf" ]; then
+    local pid; pid="$(tr -dc '0-9' < "$pidf" 2>/dev/null)"
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    rm -f "$pidf" 2>/dev/null || true
+  fi
+  ssh -O cancel -L "127.0.0.1:$port:127.0.0.1:8421" "$MB_PROFILE" </dev/null >/dev/null 2>&1 || true
+}
+
+cmd_ios() {
+  load_profile
+  local udid="" list=0 open="app" port="${MB_BAGUETTE_PORT:-8421}" stop=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --udid)  [ $# -ge 2 ] || die "ios: --udid requires a value"; udid="$2"; shift 2;;
+    --list)  list=1; shift;;
+    --app)   open="app"; shift;;
+    --browser) open="browser"; shift;;
+    --print|--url) open="print"; shift;;
+    --port)  [ $# -ge 2 ] || die "ios: --port requires a value"; port="$2"; shift 2;;
+    --stop)  stop=1; shift;;
+    *) die "ios: unknown option $1 (see: simbr help)";;
+  esac; done
+  case "$port" in ''|*[!0-9]*) die "ios: invalid --port '$port' (must be 1..65535)";; esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "ios: --port out of range '$port' (must be 1..65535)"
+  if [ -n "$udid" ]; then
+    case "$udid" in .|..|.*|*[!A-Za-z0-9._-]*) die "ios: invalid --udid '$udid'";; esac
+  fi
+  mb_ssh_ensure
+
+  if [ "$stop" -eq 1 ]; then
+    mb_ssh 'pkill -f "[b]aguette serve" >/dev/null 2>&1' </dev/null || true
+    mb_baguette_fwd_stop "$port"
+    mb_device_release
+    rm -f "$MB_HOME/baguette-window.pid" 2>/dev/null || true
+    info "stopped baguette serve + port forward (:$port)"; return 0
+  fi
+
+  if ! mb_ssh 'command -v baguette >/dev/null 2>&1 || test -x /opt/homebrew/bin/baguette' </dev/null; then
+    die "baguette is not installed on the Mac (it streams the iOS Simulator). Install:
+       simbr ssh 'brew install tddworks/tap/baguette'   # Apple Silicon + Xcode 26"
+  fi
+  if [ "$list" -eq 1 ]; then mb_ssh 'export PATH=/opt/homebrew/bin:$PATH; baguette list' </dev/null; return 0; fi
+
+  # Bracket trick `[b]aguette serve` avoids matching the remote `sh -c` wrapper itself.
+  mb_ssh 'export PATH=/opt/homebrew/bin:$PATH; mkdir -p ~/.simbr-agent; pgrep -f "[b]aguette serve" >/dev/null 2>&1 || (nohup baguette serve >~/.simbr-agent/baguette-serve.log 2>&1 </dev/null &)' </dev/null || true
+  mb_baguette_fwd_ensure "$port" || warn "stream tunnel didn't come up cleanly — retry: simbr ios"
+
+  if [ -z "$udid" ]; then
+    udid="$(mb_ssh 'export PATH=/opt/homebrew/bin:$PATH; baguette list 2>/dev/null' </dev/null | python3 -c 'import sys,json
+for l in sys.stdin:
+    l=l.strip()
+    if not l: continue
+    try: d=json.loads(l)
+    except: continue
+    if d.get("state")=="Booted": print(d.get("udid","")); break' 2>/dev/null)"
+    case "$udid" in ''|.|..|.*|*[!A-Za-z0-9._-]*) udid="" ;; esac
+  fi
+  if [ -n "$udid" ]; then mb_device_claim ios "$udid"; else mb_claim_active_devices ios; fi
+
+  local url="http://localhost:$port/simulators"
+  [ -n "$udid" ] && url="$url/$udid"
+
+  case "$open" in
+    print) printf '%s\n' "$url" ;;
+    app)   info "opening self-contained window → $url"; _mb_open_window "$url" ;;
+    *)     info "opening browser → $url";               _mb_open_browser "$url" ;;
+  esac
+  info "iOS Simulator UI ready: $url   (stop with: simbr ios --stop)"
+}
+
+# ---- android ----------------------------------------------------------------
+# Resolve a configured Android target (avd:<name>, emu:<name>, bare AVD name,
+# emulator-NNNN, or literal serial) against the currently connected adb server.
+mb_serial_for_target_value() {
+  local val="$1" want s avd
+  case "$val" in
+    avd:*|emu:*) want="${val#*:}" ;;
+    emulator-*|*:*)
+      adb -s "$val" get-state >/dev/null 2>&1 && printf '%s\n' "$val"
+      return ;;
+    *) want="$val" ;;
+  esac
+  for s in $(adb devices | awk 'NR>1 && $2=="device" && $1 ~ /^emulator-/{print $1}'); do
+    avd="$(adb -s "$s" shell getprop ro.boot.qemu.avd_name 2>/dev/null | tr -d '\r')"
+    if [ "$avd" = "$want" ]; then printf '%s\n' "$s"; return 0; fi
+  done
+  adb -s "$val" get-state >/dev/null 2>&1 && printf '%s\n' "$val"
+}
+
+# Optional default Android target: MB_ANDROID_TARGET / [android] default_target,
+# or read from a project env file configured via [android] env_file + env_keys.
+mb_android_default_serial() {
+  local val serial
+  if [ -n "${MB_ANDROID_TARGET:-}" ]; then
+    serial="$(mb_serial_for_target_value "$MB_ANDROID_TARGET")"
+    [ -n "$serial" ] && { printf '%s\n' "$serial"; return 0; }
+  fi
+  local rel_env keys key envf lroot
+  rel_env="$(cfg_or android.env_file "")"
+  keys="$(cfg_or android.env_keys "")"
+  [ -n "$rel_env" ] && [ -n "$keys" ] || return 0
+  mb_safe_relpath "$rel_env" || { warn "ignoring unsafe android.env_file '$rel_env'"; return 0; }
+  lroot="$(mb_tree_root_for "$PWD")"
+  envf="$lroot/$rel_env"
+  [ -f "$envf" ] || envf="$MB_LOCAL_ROOT/$rel_env"
+  [ -f "$envf" ] || return 0
+  for key in $keys; do
+    val="$(awk -F= -v k="$key" '$0 ~ "^[[:space:]]*"k"[[:space:]]*=" {sub(/^[^=]*=/,""); print; exit}' "$envf" | tr -d '"'\''[:space:]')"
+    [ -n "$val" ] || continue
+    serial="$(mb_serial_for_target_value "$val")"
+    [ -n "$serial" ] && { printf '%s\n' "$serial"; return 0; }
+  done
+}
+
+cmd_android() {
+  load_profile
+  local serial="" list=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --serial) [ $# -ge 2 ] || die "android: --serial requires a value"; serial="$2"; shift 2;;
+    --list) list=1; shift;;
+    *) die "android: unknown option $1";;
+  esac; done
+  require_cmd scrcpy
+  mb_ssh_ensure
+  ssh -O forward -L "127.0.0.1:5038:localhost:$MB_ADB_PORT" "$MB_PROFILE" </dev/null 2>/dev/null || true
+  ssh -O forward -L "127.0.0.1:27183:localhost:27183" "$MB_PROFILE" </dev/null 2>/dev/null || true
+  export ADB_SERVER_SOCKET="tcp:localhost:5038"
+  if ! adb devices >/dev/null 2>&1; then
+    die "can't reach the Mac's adb server on :$MB_ADB_PORT — load it on the Mac:
+       launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.simbr.agentd.plist"
+  fi
+  if [ "$list" -eq 1 ]; then adb devices -l; return 0; fi
+  if [ -z "$serial" ]; then
+    serial="$(mb_android_default_serial)"
+    [ -n "$serial" ] || serial="$(adb devices | awk 'NR>1 && $2=="device"{print $1; exit}')"
+    [ -n "$serial" ] || die "no Android device/emulator visible via the Mac's adb (start an emulator on the Mac; see: simbr android --list)"
+    info "using $serial"
+  fi
+  case "$serial" in emulator-*) mb_device_claim android "$serial" ;; esac
+
+  # Gate --no-audio on scrcpy >= 2.0 (1.x rejects it; 2.0+ needs it on WSL2
+  # where missing ALSA otherwise triggers a fatal Demuxer error).
+  local scrcpy_major audio_flag=""
+  scrcpy_major="$(scrcpy --version 2>/dev/null | sed -n '1s/^scrcpy[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+  if [ -n "$scrcpy_major" ] && [ "$scrcpy_major" -ge 2 ] 2>/dev/null; then
+    audio_flag="--no-audio"
+  else
+    warn "scrcpy ${scrcpy_major:-<1.x>} detected — omitting --no-audio (2.0+ only). Upgrade to scrcpy 2.0+/3.x for Android 12+."
+  fi
+  # shellcheck disable=SC2086
+  exec scrcpy --tunnel-host=127.0.0.1 --force-adb-forward --serial "$serial" \
+       $audio_flag --max-fps=60 --window-title="Simbr: $serial"
+}
+
+# ---- bench / ssh / status / stop --------------------------------------------
+cmd_bench() {
+  local target="${1:-}"; shift || true
+  [ -n "$target" ] || die "usage: simbr bench android [--serial S]"
+  load_profile; require_cmd python3; mb_ssh_ensure
+  exec python3 "$MB_ROOT/bench/glass_to_glass.py" --ssh-alias "$MB_PROFILE" --target "$target" "$@"
+}
+
+# `simbr ssh` does NOT sync by default: most callers read no source. Pass
+# `--sync` (or MB_SSH_SYNC=1) when the command reads synced files; it flushes
+# best-effort without creating a new session.
+cmd_ssh() {
+  load_profile; mb_ssh_ensure
+  local want_sync="${MB_SSH_SYNC:-0}"
+  [ "${1:-}" = "--sync" ] && { want_sync=1; shift; }
+  [ "$want_sync" = 1 ] && MB_SYNC_NO_CREATE=1 MB_SYNC_LENIENT=1 mb_sync_begin
+  local rc=0; mb_ssh "$@" || rc=$?
+  mb_sync_release
+  return "$rc"
+}
+
+cmd_status() {
+  load_profile
+  printf 'Profile:    %s (%s)\n' "$MB_PROFILE" "$MB_CONFIG"
+  printf 'Transport:  '; ssh -O check "$MB_PROFILE" </dev/null 2>&1 || true
+  printf 'Build lock: %s\n' "$(mb_build_lock_status)"
+  if mb_baguette_fwd_alive; then
+    printf 'iOS tunnel: running (pid %s, port %s)\n' "$(tr -dc '0-9' < "$(mb_baguette_fwd_pidfile)")" "${MB_BAGUETTE_PORT:-8421}"
+  else
+    printf 'iOS tunnel: stopped\n'
+  fi
+  printf '\nSync:\n'; mb_sync_status 2>/dev/null || true
+}
+
+# Cleanly shut down all local background state for this profile (zero leaked daemons).
+cmd_stop() {
+  load_profile
+  local port="${MB_BAGUETTE_PORT:-8421}"
+  mb_baguette_fwd_stop "$port"
+  rm -f "$MB_HOME/baguette-window.pid" 2>/dev/null || true
+  mb_sync_pause_all_idle
+  if ssh -O check "$MB_PROFILE" </dev/null 2>/dev/null; then
+    mb_device_release
+    ssh -O exit "$MB_PROFILE" </dev/null >/dev/null 2>&1 || true
+  fi
+  info "stopped local stream tunnel, paused idle sync sessions, released claims, and closed SSH master ($MB_PROFILE)."
+}
+
+# ---- cleanup: claim-aware, platform-scoped Mac memory reclamation -----------
+cleanup_usage() {
+  cat <<'USAGE'
+usage: simbr cleanup [--ios|--android|--all] [--force]
+  (default)   shut down simulators + Gradle daemons; Android emulator spared
+  --ios       simulators only (leaves Gradle daemons and the emulator alone)
+  --android   Gradle daemons + Android emulator only (leaves simulators alone)
+  --all       both platforms
+  --force     also reclaim devices claimed by another live session
+USAGE
+}
+
+cmd_cleanup() {
+  local do_ios=1 do_android=0 scoped=0 force=0 a
+  for a in "$@"; do case "$a" in
+    --all|--emulator) do_ios=1; do_android=1;;
+    --ios)            do_ios=1; do_android=0; scoped=1;;
+    --android)        do_ios=0; do_android=1; scoped=1;;
+    --force)          force=1;;
+    -h|--help)        cleanup_usage; return 0;;
+    *) die "cleanup: unknown option $a";;
+  esac; done
+  load_profile; mb_ssh_ensure
+
+  local what="simulators + Gradle daemons"
+  [ "$do_ios" -eq 1 ] && [ "$do_android" -eq 1 ] && what="simulators + Gradle daemons + Android emulator"
+  [ "$scoped" -eq 1 ] && [ "$do_ios" -eq 1 ] && what="simulators (iOS-scoped)"
+  [ "$scoped" -eq 1 ] && [ "$do_android" -eq 1 ] && what="Gradle daemons + Android emulator (Android-scoped)"
+  info "cleaning up the Mac ($what, dead sim clones, orphaned helpers) ..."
+
+  local out
+  out="$(printf '%s\n%s\n' "$(mb_remote_claim_lib)" "$(cat <<'REMOTE'
+set +e
+sw_before=$(sysctl -n vm.swapusage 2>/dev/null | awk '{print $6}')
+skipped=0
+
+if [ "$DO_IOS" = "1" ]; then
+  sims=$(mb_r_booted_sims); n=0
+  for u in $sims; do
+    if [ "$FORCE" != "1" ] && mb_r_claimed "$u"; then
+      echo "  simulator $u: CLAIMED by $(mb_r_claim_owner "$u") -> left running (--force overrides)"
+      skipped=$(( skipped + 1 )); continue
+    fi
+    xcrun simctl shutdown "$u" >/dev/null 2>&1
+    rm -f "$(mb_r_claim_file "$u")" 2>/dev/null
+    n=$(( n + 1 ))
+  done
+  echo "  booted simulators: shut down $n"
+  [ -z "$(mb_r_booted_sims)" ] && osascript -e 'tell application "Simulator" to quit' >/dev/null 2>&1
+  echo "  deleting unavailable simulator device clones"
+  xcrun simctl delete unavailable >/dev/null 2>&1
+fi
+
+if [ "$DO_ANDROID" = "1" ]; then
+  echo "  stopping Gradle daemons"
+  pkill -f GradleDaemon >/dev/null 2>&1 && echo "    stopped" || echo "    none running"
+  ADB=$(command -v adb 2>/dev/null || echo /opt/homebrew/bin/adb)
+  emus=$(mb_r_running_emus); n=0
+  for s in $emus; do
+    if [ "$FORCE" != "1" ] && mb_r_claimed "$s"; then
+      echo "  emulator $s: CLAIMED by $(mb_r_claim_owner "$s") -> left running (--force overrides)"
+      skipped=$(( skipped + 1 )); continue
+    fi
+    "$ADB" -s "$s" emu kill >/dev/null 2>&1
+    rm -f "$(mb_r_claim_file "$s")" 2>/dev/null
+    n=$(( n + 1 ))
+  done
+  echo "  Android emulators: killed $n"
+  if [ "$FORCE" = "1" ]; then
+    pkill -f qemu-system >/dev/null 2>&1 && echo "    swept leftover qemu processes"
+  fi
+fi
+
+u=$(id -u)
+echo "  reaping orphaned dev-helper leftovers (socat / upload-symbols)"
+pkill -U "$u" -P 1 -x socat >/dev/null 2>&1
+pkill -U "$u" -P 1 -x upload-symbols >/dev/null 2>&1
+
+sleep 2
+sw_after=$(sysctl -n vm.swapusage 2>/dev/null | awk '{print $6}')
+fp=$(vm_stat 2>/dev/null | awk '/Pages free/{gsub(/[.]/,"");print $3}')
+psz=$(vm_stat 2>/dev/null | sed -n 's/.*page size of \([0-9]*\) bytes.*/\1/p'); : "${psz:=4096}"
+echo "  free RAM now: $(( ${fp:-0} * psz / 1048576 ))MB   (swap used: ${sw_before:-?} -> ${sw_after:-?})"
+[ "$skipped" -gt 0 ] && echo "  $skipped device(s) left running because another session claimed them."
+true
+REMOTE
+)" | mb_ssh "MB_STATE=$(printf '%q' "$MB_MAC_STATE_DIR") DO_IOS=$do_ios DO_ANDROID=$do_android FORCE=$force MB_TTL=$(printf '%q' "$MB_CLAIM_TTL_SEC") bash -s" 2>&1)"
+  local rc=$?
+  printf '%s\n' "$out"
+  [ "$do_android" -eq 1 ] || info "(Android emulator + Gradle daemons left alone — add --all to reclaim them too.)"
+  [ "$do_ios" -eq 1 ]     || info "(iOS simulators left alone — add --all to reclaim them too.)"
+  info "cleanup done. Swap drains lazily as macOS reclaims freed pages."
+  return "$rc"
+}
+
+# ---- claims: device ownership registry --------------------------------------
+cmd_claims() {
+  load_profile; mb_ssh_ensure
+  printf '%s\n%s\n' "$(mb_remote_claim_lib)" "$(cat <<'REMOTE'
+set +e
+d="$HOME/${MB_STATE:-.simbr}/claims"
+[ -d "$d" ] || { echo "no device claims"; exit 0; }
+found=0
+printf '%-38s %-6s %-24s %s\n' DEVICE KIND OWNER AGE
+for f in "$d"/*.claim; do
+  [ -f "$f" ] || continue
+  id=$(basename "$f" .claim)
+  mb_r_claimed "$id" || continue
+  ts=$(awk -F'\t' 'NR==1{print $1}' "$f"); o=$(awk -F'\t' 'NR==1{print $2}' "$f")
+  k=$(awk -F'\t' 'NR==1{print $3}' "$f")
+  printf '%-38s %-6s %-24s %sm\n' "$id" "${k:-?}" "${o:-?}" "$(( ( $(date +%s) - ts ) / 60 ))"
+  found=1
+done
+[ "$found" = "1" ] || echo "  (none)"
+REMOTE
+)" | mb_ssh "MB_STATE=$(printf '%q' "$MB_MAC_STATE_DIR") MB_TTL=$(printf '%q' "$MB_CLAIM_TTL_SEC") bash -s" 2>/dev/null
+}
+
+cmd_claim() {
+  load_profile; mb_ssh_ensure
+  local -a ids=(); local kind="" refresh=""
+  while [ $# -gt 0 ]; do case "$1" in
+    ios|android) kind="$1"; shift;;
+    --refresh)   refresh="${2:-600}"; shift 2 || die "claim: --refresh needs seconds";;
+    -h|--help)   echo "usage: simbr claim [ios|android] [<udid|serial>...] [--refresh SECS]   (no id = claim all live devices)"; return 0;;
+    -*)          die "claim: unknown option $1";;
+    *)           ids+=("$1"); shift;;
+  esac; done
+  if [ -n "$refresh" ]; then
+    case "$refresh" in ''|*[!0-9]*|0) die "claim: --refresh must be positive whole seconds, got '$refresh'";; esac
+  fi
+  _do_claim_once() {
+    if [ "${#ids[@]}" -gt 0 ]; then
+      [ -n "$kind" ] || die "claim: name the platform too, e.g. simbr claim ios <udid>"
+      mb_device_claim "$kind" "${ids[@]}"
+    else
+      case "${kind:-both}" in
+        ios)     mb_claim_active_devices ios ;;
+        android) mb_claim_active_devices android ;;
+        *)       mb_claim_active_devices ios; mb_claim_active_devices android ;;
+      esac
+    fi
+  }
+  _do_claim_once
+  if [ "${#ids[@]}" -gt 0 ]; then
+    info "claimed ${#ids[@]} $kind device(s) for $(mb_claim_owner) (expires in $(( MB_CLAIM_TTL_SEC / 60 ))m)"
+  else
+    info "claimed all live ${kind:-iOS + Android} devices for $(mb_claim_owner)"
+  fi
+  if [ -n "$refresh" ]; then
+    info "refreshing claim every ${refresh}s until interrupted (Ctrl-C to stop) ..."
+    trap 'exit 0' INT TERM
+    while sleep "$refresh"; do _do_claim_once; done
+  fi
+}
+
+cmd_release() {
+  load_profile; mb_ssh_ensure
+  case "${1:-}" in
+    -h|--help) echo "usage: simbr release [<udid|serial>...]   (no id = release every claim this workspace owns)"; return 0;;
+  esac
+  if [ $# -gt 0 ]; then mb_device_release "$@"; info "released $# device claim(s)"
+  else mb_device_release; info "released every device claim owned by $(mb_claim_owner)"; fi
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    setup)   cmd_setup "$@" ;;
+    init)    cmd_init "$@" ;;
+    upgrade-agent) load_profile; mb_ssh_ensure; mb_setup_mac_agent ;;
+    doctor)  cmd_doctor "$@" ;;
+    exec)    cmd_exec "$@" ;;
+    make)    cmd_make "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    pull)    load_profile; mb_ssh_ensure; mb_pull "$@" ;;
+    shims)   case "${1:-}" in install) mb_install_shims;; uninstall) mb_uninstall_shims;; *) die "usage: simbr shims install|uninstall";; esac ;;
+    sync)    load_profile; mb_sync_target
+             case "${1:-}" in
+               start) mb_sync_start;; flush) mb_sync_flush;; status) mb_sync_status;; stop) mb_sync_stop;;
+               restart) mb_sync_restart;; drift) mb_sync_drift;; pause) mb_sync_pause;; resume) mb_sync_resume;;
+               gc) mb_sync_gc;;
+               migrate) mb_build_lock_acquire "sync migrate" || exit $?; trap 'mb_build_lock_release' EXIT; mb_sync_migrate; local _mrc=$?; mb_build_lock_release; exit "$_mrc";;
+               where) mb_sync_where;;
+               *) die "usage: simbr sync start|flush|status|stop|restart|drift|pause|resume|gc|migrate|where";;
+             esac ;;
+    ios)     cmd_ios "$@" ;;
+    android) cmd_android "$@" ;;
+    bench)   cmd_bench "$@" ;;
+    ssh)     cmd_ssh "$@" ;;
+    status)  cmd_status "$@" ;;
+    stop)    cmd_stop "$@" ;;
+    cleanup) cmd_cleanup "$@" ;;
+    reclaim-disk) cmd_reclaim_disk "$@" ;;
+    orphans) load_profile; mb_ssh_ensure
+             if [ "${1:-}" = "--stop" ] && [ -n "${2:-}" ] && [ "$2" != "--force" ]; then mb_stop_named "$2" "${3:-}" || exit 1
+             elif [ "${1:-}" = "--stop" ]; then mb_reap_orphans
+             else mb_reap_orphans --dry-run; fi
+             info "build processes running on the Mac now: ${MB_MAC_BUSY:-none}" ;;
+    claims)  cmd_claims "$@" ;;
+    claim)   cmd_claim "$@" ;;
+    release) cmd_release "$@" ;;
+    version) cat "$MB_ROOT/VERSION" ;;
+    help|-h|--help) usage ;;
+    *) err "unknown command: $cmd"; usage; exit 2 ;;
+  esac
+}
+# MB_SOURCE_ONLY=1: define everything, run nothing (tests drive functions directly).
+[ "${MB_SOURCE_ONLY:-0}" = 1 ] || main "$@"

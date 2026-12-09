@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Fake macOS vm_stat. FAKE_FREE_PAGES controls reported free memory
+# (16 KB pages, as on Apple Silicon).
+cat <<EOF
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                          ${FAKE_FREE_PAGES:-6400}.
+Pages speculative:                   0.
+EOF

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Fake adb. Devices come from $FAKE_STATE/adb_devices; `emu kill` is recorded
+# to $FAKE_STATE/emu_kills instead of executed.
+if [ "${1:-}" = "devices" ]; then cat "$FAKE_STATE/adb_devices" 2>/dev/null; exit 0; fi
+if [ "${1:-}" = "-s" ] && [ "${3:-}" = "emu" ] && [ "${4:-}" = "kill" ]; then
+  echo "$2" >> "$FAKE_STATE/emu_kills"
+  grep -v "^$2	" "$FAKE_STATE/adb_devices" > "$FAKE_STATE/.a" 2>/dev/null
+  mv "$FAKE_STATE/.a" "$FAKE_STATE/adb_devices" 2>/dev/null
+  exit 0
+fi
+exit 0

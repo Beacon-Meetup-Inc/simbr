@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Fake `xcrun simctl`. Booted devices come from $FAKE_STATE/booted_sims (and
+# $FAKE_STATE/booted_later, below);
+# shutdowns are appended to $FAKE_STATE/sim_shutdowns instead of executed.
+[ "${1:-}" = "simctl" ] || exit 0
+shift
+case "${1:-}" in
+  list)     cat "$FAKE_STATE/booted_sims" 2>/dev/null
+            # booted_later: "<n> <line>" — <line> is also listed from call n+1 on
+            # (a simulator booted between a listing and the action on it).
+            if [ -f "$FAKE_STATE/booted_later" ]; then
+              echo x >> "$FAKE_STATE/list_calls"
+              read -r n line < "$FAKE_STATE/booted_later"
+              [ "$(wc -l < "$FAKE_STATE/list_calls")" -gt "$n" ] && echo "$line"
+            fi ;;
+  shutdown) echo "$2" >> "$FAKE_STATE/sim_shutdowns"
+            # Reflect the shutdown in the booted list so follow-up probes agree.
+            grep -v "$2" "$FAKE_STATE/booted_sims" > "$FAKE_STATE/.b" 2>/dev/null
+            mv "$FAKE_STATE/.b" "$FAKE_STATE/booted_sims" 2>/dev/null ;;
+  delete)   echo "$2" >> "$FAKE_STATE/sim_deletes" ;;
+esac
+exit 0
